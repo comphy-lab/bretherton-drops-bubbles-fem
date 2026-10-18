@@ -444,7 +444,7 @@ def polish_confined_state(problem, case, output, label, *, initial_relaxation=0.
     The core restores its own full two-phase snapshot before remeshing, and
     propagates failures without inversion reports. Failed-inversion retries
     share a mesh stage's budget. A quality remesh after convergence starts a
-    new stage at unchanged damping; interpolation requires another steady check.
+    new stage with an undamped Newton step; interpolation requires another steady check.
     Each stage permits at most 40 updates, with at most 160 updates in total.
     Gmsh files referenced by the snapshots must remain in their run directory.
     """
@@ -505,6 +505,7 @@ def polish_confined_state(problem, case, output, label, *, initial_relaxation=0.
                 self.remeshes += 1
                 if self.remesh_after_convergence:
                     self.stage_updates = 0
+                    self.relaxation = 1.0
                 else:
                     self.relaxation *= 0.5
                 self.remesh_after_convergence = False
@@ -605,6 +606,25 @@ def stationary_bond_schedule(case):
     if bond != physics["bond"]:
         raise ValueError("target Bond number not reached within max_bond_steps")
     return schedule
+
+
+def stationary_stop_index(case, stop_after_bond_index=None, *, restart=None):
+    """Validate a finite stationary phase without changing the case's Bond ladder."""
+    schedule = stationary_bond_schedule(case)
+    if stop_after_bond_index is None:
+        return len(schedule) - 1
+    if case["physics"]["problem"] != "finite_gas_bubble":
+        raise ValueError("a stationary phase stop requires a finite-gas case")
+    if (type(stop_after_bond_index) is not int
+            or not 0 <= stop_after_bond_index < len(schedule)):
+        raise ValueError("stationary stop index is outside the case Bond ladder")
+    if restart is not None:
+        stage = restart["stage"]
+        start = stage["bond_index"]
+        if (stop_after_bond_index < start or
+                (stop_after_bond_index == start and stage["kind"] == "completed_polish")):
+            raise ValueError("stationary phase must advance beyond a completed restart stage")
+    return stop_after_bond_index
 
 
 def stationary_layout(problem, azimuthal_stability):
@@ -863,19 +883,22 @@ def _load_stationary_restart(problem, case, output, restart, azimuthal_stability
                                   "bond": stage["bond"], "receipt": "restart-load.json"})
 
 
-def run_model(case, output, *, azimuthal_stability=False, restart=None):
+def run_model(case, output, *, azimuthal_stability=False, restart=None,
+              stop_after_bond_index=None):
     """Execute one bounded stationary case after its runner writes provenance."""
     if not isinstance(azimuthal_stability, bool):
         raise TypeError("azimuthal_stability must be a boolean")
+    case = validate_case(case)
+    stop_index = stationary_stop_index(case, stop_after_bond_index, restart=restart)
     import numpy as np
     from pyoomph.output.states import copy_state_file
 
-    case = validate_case(case)
     output = Path(output)
     p, solve, tol = case["physics"], case["solve"], case["tolerances"]
     if not (output / "run-manifest.json").is_file():
         raise ValueError("runner manifest must precede native execution")
     route = []
+    stage_checkpoint = None
     with build_problem(case, initial_bond=solve["initial_bond"]) as problem:
         problem.set_output_directory(str(output / "solver"))
         problem.set_linear_solver("superlu")
@@ -892,8 +915,9 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None):
             if restart["stage"]["kind"] == "pending_polish":
                 route.append(polish_confined_state(problem, case, output, f"resume_{start_index:03d}",
                     initial_relaxation=0.5 if start_index == 0 else 1.0))
-                route.append(_checkpoint_stationary_state(problem, case, output,
-                                                          start_index, azimuthal_stability))
+                stage_checkpoint = _checkpoint_stationary_state(
+                    problem, case, output, start_index, azimuthal_stability)
+                route.append(stage_checkpoint)
         elif solve["relax_time"]:
             problem.run(solve["relax_time"], startstep=solve["start_step"],
                 outstep=case["output"]["cadence"], maxstep=solve["relax_time"] / 8,
@@ -902,22 +926,29 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None):
         if restart is None:
             if p["problem"] == "finite_gas_bubble":
                 route.append(polish_confined_state(problem, case, output, "seed"))
-                _checkpoint_stationary_state(problem, case, output, 0, azimuthal_stability)
+                stage_checkpoint = _checkpoint_stationary_state(
+                    problem, case, output, 0, azimuthal_stability)
             else:
                 problem.solve(max_newton_iterations=solve["max_newton_iterations"])
         bond = schedule[start_index]
-        for bond_index in range(start_index + 1, len(schedule)):
+        for bond_index in range(start_index + 1, stop_index + 1):
             bond = schedule[bond_index]
             problem.get_global_parameter("Bo").value = bond
             if p["problem"] == "finite_gas_bubble":
                 route.append(polish_confined_state(problem, case, output, f"bond_{len(route):03d}",
                                                     initial_relaxation=1.0))
-                _checkpoint_stationary_state(problem, case, output, bond_index, azimuthal_stability)
+                stage_checkpoint = _checkpoint_stationary_state(
+                    problem, case, output, bond_index, azimuthal_stability)
             else:
                 problem.solve(max_newton_iterations=solve["max_newton_iterations"])
             route.append({"bond": bond})
-        if bond != p["bond"]:
-            raise ValueError("target Bond number not reached within max_bond_steps")
+        if bond != schedule[stop_index]:
+            raise ValueError("selected stationary phase endpoint was not reached")
+        partial_phase = stop_index != len(schedule) - 1
+        if partial_phase and (not isinstance(stage_checkpoint, dict)
+                              or stage_checkpoint.get("bond_index") != stop_index
+                              or not stage_checkpoint.get("resume_packet")):
+            raise ValueError("stationary phase lacks its verified checkpoint packet")
         residual = _stationary_residual(problem)
         lower_flux = problem.observable("flux", "liquid/lower")
         upper_flux = problem.observable("flux", "liquid/upper")
@@ -925,7 +956,8 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None):
                                     / problem.observable("area", "liquid/lower"), 0))
         liquid_velocity_rms = bulk_velocity_rms(problem.observable("velocity_squared"),
                                                 problem.observable("volume"))
-        summary = {"status": "completed", "completion_reached": False,
+        summary = {"status": "phase_completed" if partial_phase else "completed",
+            "completion_reached": False,
             "azimuthal_stability": azimuthal_stability,
             "problem": p["problem"], "route": route, "ca_in": float(p["ca_in"]),
             "bond": bond, "frame_speed": problem.frame_speed(),
@@ -975,12 +1007,21 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None):
                               gas_static_velocity=summary["gas_velocity_rms"] <= tol["static_velocity_absolute"],
                               static_frame_speed=math.isfinite(summary["frame_speed"]) and
                               abs(summary["frame_speed"]) <= tol["static_velocity_absolute"])
-        transfer = output / "solver" / "final.dump"
-        destination = output / "checkpoints" / "final.dump"
+        state_name = "phase_final.dump" if partial_phase else "final.dump"
+        transfer = output / "solver" / state_name
+        destination = output / "checkpoints" / state_name
         destination.parent.mkdir(exist_ok=True)
         problem.save_state(str(transfer), quiet=True)
         copy_state_file(str(transfer), str(destination), copy_mesh_files=True)
-        summary.update(checks=checks, completion_reached=all(checks.values()),
-            scientific_status="checks_passed" if all(checks.values()) else "checks_failed",
+        passed = all(checks.values())
+        summary.update(checks=checks, completion_reached=passed and not partial_phase,
+            scientific_status=("phase_checks_passed" if partial_phase else "checks_passed")
+                              if passed else "checks_failed",
             checkpoint=str(destination.relative_to(output)))
+        if stop_after_bond_index is not None:
+            summary.update(phase_completion_reached=passed,
+                stationary_phase={"stop_after_bond_index": stop_index,
+                    "attained_bond": bond, "case_target_bond": p["bond"],
+                    "case_target_reached": not partial_phase,
+                    "verified_checkpoint": stage_checkpoint})
     return summary

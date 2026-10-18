@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
+import inspect
 import json
+import os
+import shutil
 import struct
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -16,8 +21,18 @@ import pytest
 from problems import paper_bubble
 from runners import run_paper_case as runner
 
-PARENT_COMMIT = "acdcf57ec39124f0d418d5e1ab9ed4a8f84699b7"
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def fixture_git(root, *args):
+    """Keep disposable fixture commands independent of the caller's Git context."""
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith("GIT_")}
+    environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return subprocess.check_output(["git", "-C", str(root),
+        "-c", "user.name=Software Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        env=environment)
 
 
 def dump_header(reference, *, marker="init", payload=b"software fixture: no native fields"):
@@ -34,21 +49,78 @@ def dump_header(reference, *, marker="init", payload=b"software fixture: no nati
             + string("EOF_pyoomph"))
 
 
+@pytest.fixture(scope="session")
+def source_lineage(tmp_path_factory):
+    """Actual temporary Git ancestry for software fixtures, never production custody."""
+    root = tmp_path_factory.mktemp("stationary-source-fixture")
+    paths = sorted(set(runner.METHOD_FILES) | {
+        str(path.relative_to(ROOT)) for path in (ROOT / "problems").glob("*.py")})
+    old_reason = None
+    for relative in paths:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = (ROOT / relative).read_bytes()
+        if relative == "problems/paper_bubble.py":
+            damping = b"                    self.relaxation = 1.0\n"
+            if raw.count(damping) != 1:
+                old_reason = "quality-remesh damping assignment is not unique"
+            else:
+                old = raw.replace(damping, b"")
+                if runner._physics_contract(old) == runner._physics_contract(raw):
+                    old_reason = "damping mutation leaves the physics contract unchanged"
+                else:
+                    raw = old
+        path.write_bytes(raw)
+    (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+
+    def git(*args):
+        # Scope deterministic fixture identity and disabled hooks/signing to this
+        # disposable data repository; production commit controls are unchanged.
+        return fixture_git(root, *args)
+
+    git("init", "--quiet")
+    assert Path(git("rev-parse", "--absolute-git-dir").decode().strip()) == root / ".git"
+    git("add", ".")
+    git("commit", "--quiet", "-m", "Record baseline software fixture")
+    old_commit = git("rev-parse", "HEAD").decode().strip() if old_reason is None else None
+    for relative in paths:
+        shutil.copyfile(ROOT / relative, root / relative)
+    git("add", ".")
+    git("commit", "--quiet", "--allow-empty", "-m", "Record current software fixture")
+    parent_commit = git("rev-parse", "HEAD").decode().strip()
+    with (root / "runners/run_paper_case.py").open("a") as stream:
+        stream.write("\n# Compatible software fixture descendant.\n")
+    model = root / "problems/paper_bubble.py"
+    lines = model.read_text().splitlines(keepends=True)
+    function = next(node for node in ast.parse(model.read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "run_model")
+    lines.insert(function.end_lineno, "    pass  # Unreachable compatible orchestration change.\n")
+    model.write_text("".join(lines))
+    git("add", ".")
+    git("commit", "--quiet", "-m", "Record compatible software descendant")
+    return SimpleNamespace(root=root, old_commit=old_commit, old_reason=old_reason,
+                           commit=parent_commit, head=git("rev-parse", "HEAD").decode().strip())
+
+
 @pytest.fixture
-def restart_bundle(tmp_path, monkeypatch):
+def restart_bundle(tmp_path, monkeypatch, source_lineage):
     """Real Git source identity with synthetic dump/environment; software evidence only."""
+    # runner._git must read the disposable repository even when called from a hook.
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
     case_path = ROOT / "validation/herradaEtAl_paper_model/cases/h15-bo1p56.json"
     case = paper_bubble.read_case(case_path)
-    current = runner.component_revision()
-    current.update(commit=PARENT_COMMIT, head=PARENT_COMMIT, clean=True, status=[])
+    current = runner.component_revision(source_lineage.root)
+    parent_commit = source_lineage.commit
     source_records = {}
     for relative in current["sources"]:
-        raw = runner._git(ROOT, "show", f"{PARENT_COMMIT}:{relative}")
+        raw = runner._git(source_lineage.root, "show", f"{parent_commit}:{relative}")
         assert raw is not None
         digest = hashlib.sha256(raw).hexdigest()
         source_records[relative] = {"sha256": digest, "committed_sha256": digest,
                                     "committed_matches": True}
-    component = {"commit": PARENT_COMMIT, "head": PARENT_COMMIT, "clean": True,
+    component = {"commit": parent_commit, "head": parent_commit, "clean": True,
                  "status": [], "sources": source_records}
     environment = {"available": True, "version": "software_standin",
         "commit": paper_bubble.PYOOMPH_COMMIT, "url": "https://github.com/comphy-lab/pyoomph",
@@ -65,7 +137,7 @@ def restart_bundle(tmp_path, monkeypatch):
     state.write_bytes(dump_header(reference))
     retained_case = attempt / "case.json"
     retained_case.write_bytes(case_path.read_bytes())
-    manifest = {"schema": "pyoomph-runner-manifest-v1", "component_commit": PARENT_COMMIT,
+    manifest = {"schema": "pyoomph-runner-manifest-v1", "component_commit": parent_commit,
                 "component": component, "pyoomph": copy.deepcopy(environment), "case_id": case["case_id"],
                 "case_path": str(retained_case), "case_file": str(retained_case),
                 "case_sha256": runner.sha256_file(retained_case),
@@ -85,6 +157,7 @@ def restart_bundle(tmp_path, monkeypatch):
     packet_path.write_text(json.dumps(packet))
     monkeypatch.setattr(runner, "component_revision", lambda: copy.deepcopy(current))
     monkeypatch.setattr(runner, "pyoomph_revision", lambda: copy.deepcopy(environment))
+    monkeypatch.setattr(runner, "ROOT", source_lineage.root)
 
     def no_native(*args, **kwargs):
         raise AssertionError("software restart tests must never execute native solves")
@@ -92,7 +165,8 @@ def restart_bundle(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "run_model", no_native)
     return SimpleNamespace(case=case, case_path=retained_case, current=current,
         environment=environment, manifest=manifest, manifest_path=manifest_path,
-        packet=packet, packet_path=packet_path, state=state, mesh=mesh)
+        packet=packet, packet_path=packet_path, state=state, mesh=mesh,
+        parent_commit=parent_commit, source_lineage=source_lineage)
 
 
 def admit(bundle):
@@ -111,12 +185,60 @@ def rewrite_parent(bundle):
     write_packet(bundle)
 
 
+def test_fixture_git_context_cannot_mutate_a_foreign_repository(tmp_path, monkeypatch):
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "keep.txt").write_text("Foreign repository must stay unchanged.\n")
+    fixture_git(foreign, "init", "--quiet")
+    fixture_git(foreign, "add", ".")
+    fixture_git(foreign, "commit", "--quiet", "-m", "Record foreign fixture")
+    (foreign / "staged.txt").write_text("Keep this staging state.\n")
+    fixture_git(foreign, "add", "staged.txt")
+    (foreign / "untracked.txt").write_text("Keep this untracked file.\n")
+
+    def foreign_snapshot():
+        return {str(path.relative_to(foreign)): (path.read_bytes(), path.stat().st_mode & 0o7777)
+                for path in foreign.rglob("*") if path.is_file()}
+
+    before = foreign_snapshot()
+    fixture_root = tmp_path / "isolated-source"
+    fixture_root.mkdir()
+    contaminated = {
+        "GIT_DIR": str(foreign / ".git"), "GIT_WORK_TREE": str(foreign),
+        "GIT_INDEX_FILE": str(foreign / ".git/index"),
+        "GIT_COMMON_DIR": str(foreign / ".git"),
+        "GIT_OBJECT_DIRECTORY": str(foreign / ".git/objects"),
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree",
+        "GIT_CONFIG_VALUE_0": str(foreign),
+    }
+    for key, value in contaminated.items():
+        monkeypatch.setenv(key, value)
+    # The unsafe inherited context really resolves to the foreign repository.
+    unsafe_gitdir = subprocess.check_output([
+        "git", "-C", str(fixture_root), "rev-parse", "--absolute-git-dir"])
+    assert Path(unsafe_gitdir.decode().strip()) == foreign / ".git"
+    lineage = source_lineage.__wrapped__(SimpleNamespace(mktemp=lambda name: fixture_root))
+    assert Path(fixture_git(fixture_root, "rev-parse", "--absolute-git-dir").decode().strip()) == (
+        fixture_root / ".git")
+    bundle = restart_bundle.__wrapped__(tmp_path / "bundle", monkeypatch, lineage)
+    assert not any(key.startswith("GIT_") for key in os.environ)
+    assert runner._git(lineage.root, "rev-parse", "HEAD").decode().strip() == lineage.head
+    assert admit(bundle)["stage"]["bond_index"] == 9
+    assert foreign_snapshot() == before
+
+
 def test_incomplete_original_parent_is_admitted_with_explicit_stationary_compatibility(restart_bundle):
     bundle = restart_bundle
     assert not (bundle.manifest_path.parent / "summary.json").exists()
     admitted = admit(bundle)
+    assert bundle.parent_commit != bundle.current["head"]
+    parent_model = runner._git(bundle.source_lineage.root, "show",
+                              f"{bundle.parent_commit}:problems/paper_bubble.py")
+    current_model = (bundle.source_lineage.root / "problems/paper_bubble.py").read_bytes()
+    assert parent_model != current_model
+    assert runner._physics_contract(parent_model) == runner._physics_contract(current_model)
     assert admitted["mesh_exchange"] == {bundle.packet["meshes"][0]["stored_path"]: str(bundle.mesh)}
-    assert admitted["compatibility"]["parent_commit"] == PARENT_COMMIT
+    assert admitted["compatibility"]["parent_commit"] == bundle.parent_commit
     assert admitted["compatibility"]["physics_ast_sha256"]
     assert admitted["stage"]["bond_index"] == 9
 
@@ -137,7 +259,7 @@ def test_restart_tampering_refuses_before_any_new_output(restart_bundle, tmp_pat
     elif fault == "parent_bytes":
         bundle.manifest_path.write_bytes(b"changed")
     elif fault == "parent_dirty":
-        bundle.manifest["component"].update(clean=False, commit=PARENT_COMMIT + "-dirty")
+        bundle.manifest["component"].update(clean=False, commit=bundle.parent_commit + "-dirty")
         rewrite_parent(bundle)
     elif fault == "unknown_source":
         bundle.manifest["component"].update(commit="0" * 40, head="0" * 40)
@@ -201,7 +323,7 @@ def test_restart_check_is_read_only_and_manifest_binds_official_lineage(
         assert lineage["sha256"] == runner.sha256_file(bundle.state)
         assert lineage["parent_manifest"] == restart["parent_manifest"]
         assert lineage["packet_sha256"] == runner.sha256_file(bundle.packet_path)
-        assert lineage["parent_component_commit"] == PARENT_COMMIT
+        assert lineage["parent_component_commit"] == bundle.parent_commit
         assert lineage["parent_native_core_sha256"] == "3" * 64
         assert len((out / runner.PROGRESS).read_text().splitlines()) == 1
         return {"status": "completed", "completion_reached": True,
@@ -223,6 +345,128 @@ def test_physics_or_polish_changes_are_incompatible_even_with_clean_metadata(res
     current["sources"]["problems/paper_mesh.py"]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="supporting method"):
         runner._parent_source_contract(bundle.manifest, current)
+
+
+def test_old_damping_source_is_not_admitted_as_current_lineage(restart_bundle):
+    bundle = restart_bundle
+    old = bundle.source_lineage.old_commit
+    assert old is not None, bundle.source_lineage.old_reason
+    old_model = runner._git(bundle.source_lineage.root, "show", f"{old}:problems/paper_bubble.py")
+    current_model = (bundle.source_lineage.root / "problems/paper_bubble.py").read_bytes()
+    assert runner._physics_contract(old_model) != runner._physics_contract(current_model)
+    parent = copy.deepcopy(bundle.manifest)
+    parent["component_commit"] = old
+    parent["component"].update(commit=old, head=old)
+    for relative, record in parent["component"]["sources"].items():
+        raw = runner._git(bundle.source_lineage.root, "show", f"{old}:{relative}")
+        digest = hashlib.sha256(raw).hexdigest()
+        record.update(sha256=digest, committed_sha256=digest)
+    with pytest.raises(ValueError, match="equations, layout or bounded polish"):
+        runner._parent_source_contract(parent, bundle.current)
+
+
+@pytest.mark.parametrize("index", [-1, 17, True, 0.5])
+def test_invalid_stationary_phase_index_refuses_without_native_import(index):
+    case = paper_bubble.read_case(ROOT / "validation/herradaEtAl_paper_model/cases/h15-bo1p56.json")
+    with pytest.raises(ValueError, match="stop index"):
+        paper_bubble.stationary_stop_index(case, index)
+
+
+@pytest.mark.parametrize("kind,start,stop", [
+    ("pending_polish", 9, 8), ("completed_polish", 9, 8), ("completed_polish", 9, 9),
+])
+def test_stationary_phase_cannot_go_backwards_or_repeat_completed_polish(kind, start, stop):
+    case = paper_bubble.read_case(ROOT / "validation/herradaEtAl_paper_model/cases/h15-bo1p56.json")
+    with pytest.raises(ValueError, match="advance"):
+        paper_bubble.stationary_stop_index(case, stop,
+            restart={"stage": {"kind": kind, "bond_index": start}})
+
+
+def test_phase_check_validates_before_provenance_or_output(tmp_path, monkeypatch):
+    case = ROOT / "validation/herradaEtAl_paper_model/cases/h15-bo1p56.json"
+
+    def no_provenance():
+        raise AssertionError("--check must not inspect the native environment")
+
+    monkeypatch.setattr(runner, "component_revision", no_provenance)
+    monkeypatch.setattr(runner, "pyoomph_revision", no_provenance)
+    assert runner.main([str(case), "--check", "--stop-after-bond-index", "0"]) == 0
+    out = tmp_path / "absent"
+    with pytest.raises(SystemExit) as error:
+        runner.main([str(case), "--check", "--out", str(out),
+                     "--stop-after-bond-index", "17"])
+    assert error.value.code == 2 and not out.exists()
+
+
+@pytest.mark.parametrize("failed", [None, "stationary", "lower_static_pressure", "flux",
+                                   "volume", "volume_integrals"])
+def test_phase_exit_requires_every_original_scientific_check(failed):
+    checks = dict.fromkeys(("stationary", "lower_static_pressure", "flux", "volume",
+                            "volume_integrals"), True)
+    if failed is not None:
+        checks[failed] = False
+    passed = all(checks.values())
+    summary = {"status": "phase_completed", "completion_reached": False,
+               "phase_completion_reached": passed, "checks": checks,
+               "scientific_status": "phase_checks_passed" if passed else "checks_failed"}
+    assert runner.exit_status(summary) == (0 if passed else 1)
+    assert summary["completion_reached"] is False
+
+
+def test_phase_final_event_is_distinct_from_completed_case(restart_bundle, tmp_path, monkeypatch):
+    bundle = restart_bundle
+    out = tmp_path / "phase-output"
+
+    def execute(case, output, *, azimuthal_stability, restart, stop_after_bond_index):
+        assert stop_after_bond_index == 9 and restart["stage"]["kind"] == "pending_polish"
+        assert json.loads((output / runner.MANIFEST).read_text())["stop_after_bond_index"] == 9
+        return {"status": "phase_completed", "completion_reached": False,
+                "phase_completion_reached": True, "scientific_status": "phase_checks_passed",
+                "checks": {"stationary": True, "lower_static_pressure": True,
+                           "flux": True, "volume": True, "volume_integrals": True}}
+
+    monkeypatch.setattr(runner, "run_model", execute)
+    assert runner.main([str(bundle.case_path), "--out", str(out), "--azimuthal-stability",
+        "--restart-from", str(bundle.packet_path), "--stop-after-bond-index", "9"]) == 0
+    events = [json.loads(line) for line in (out / runner.PROGRESS).read_text().splitlines()]
+    assert events[-1]["status"] == "phase_completed"
+
+
+def test_quality_remesh_damping_and_inversion_budgets_without_native_import():
+    """Exercise the actual counter's event contract, not native hook dispatch/recovery."""
+    function = ast.parse(inspect.getsource(paper_bubble.polish_confined_state)).body[0]
+    budget = next(node for node in function.body if isinstance(node, ast.ClassDef))
+    scope = {"GenericProblemHooks": object, "stage_limit": 40, "initial_relaxation": 0.5,
+             "problem": SimpleNamespace(_get_inversion_reports=lambda: 0)}
+    # Execute only the actual local counter class, excluding native imports.
+    exec(  # noqa: S102
+        compile(ast.Module(body=[budget], type_ignores=[]), "budget-software-fixture", "exec"),
+        scope,
+    )
+    counter = scope["Budget"]()
+    counter.actions_before_newton_solve()
+    for _ in range(34):
+        counter.actions_after_newton_step()
+    counter.actions_after_newton_solve()
+    counter.actions_before_remeshing([])
+    counter.actions_after_remeshing()
+    assert (counter.relaxation, counter.stage_updates, counter.updates) == (1.0, 0, 34)
+    counter.actions_before_newton_solve()
+    counter.actions_after_newton_step()
+    counter.actions_before_remeshing([])
+    counter.actions_after_remeshing()
+    assert (counter.relaxation, counter.stage_updates, counter.updates) == (0.5, 1, 35)
+    counter.actions_after_remeshing()  # Load notifications cannot reset or promote it.
+    assert (counter.relaxation, counter.stage_updates, counter.updates) == (0.5, 1, 35)
+    assert counter.remaining_updates() == 39
+    counter.actions_before_remeshing([])
+    counter.actions_after_remeshing()
+    with pytest.raises(RuntimeError, match="three-remesh"):
+        counter.actions_before_remeshing([])
+    counter.updates = 160
+    assert counter.remaining_updates() == 0
+    with pytest.raises(RuntimeError, match="Newton budget"):
+        counter.actions_before_newton_solve()
 
 
 @pytest.mark.parametrize("bad", [b"", b"not a state", dump_header("fixture.msh")[:-1]])
@@ -271,10 +515,16 @@ def test_missing_bc_cache_or_nonzero_eigen_payload_is_refused(tmp_path):
         runner.state_bc_cache_marker(path)
 
 
-@pytest.mark.parametrize("stage_kind,index", [("pending_polish", 0), ("pending_polish", 9),
-                                             ("completed_polish", 9), ("completed_polish", 16)])
+@pytest.mark.parametrize("stage_kind,index,stop", [
+    ("pending_polish", 0, None), ("pending_polish", 9, None),
+    ("completed_polish", 9, None), ("completed_polish", 16, None),
+    ("fresh", 0, 0), ("fresh", 0, 4), ("fresh", 0, 16),
+    ("pending_polish", 0, 0), ("pending_polish", 9, 9),
+    ("pending_polish", 9, 12), ("completed_polish", 9, 12),
+    ("completed_polish", 9, 16),
+])
 def test_resume_skips_seed_selects_bound_polish_and_finishes_unchanged_checks(
-    tmp_path, monkeypatch, stage_kind, index,
+    tmp_path, monkeypatch, stage_kind, index, stop,
 ):
     """A Python orchestration stand-in; the real native smoke remains a separate run."""
     case = paper_bubble.read_case(ROOT / "validation/herradaEtAl_paper_model/cases/h15-bo1p56.json")
@@ -303,7 +553,8 @@ def test_resume_skips_seed_selects_bound_polish_and_finishes_unchanged_checks(
             calls.append("initialise")
 
         def run(self, *args, **kwargs):
-            raise AssertionError("a stationary resume must not regenerate its transient seed")
+            assert stage_kind == "fresh", "a resume must not regenerate its transient seed"
+            calls.append("transient")
 
         def get_global_parameter(self, name):
             return parameters[name]
@@ -344,7 +595,8 @@ def test_resume_skips_seed_selects_bound_polish_and_finishes_unchanged_checks(
 
     def checkpoint(problem, same_case, output, bond_index, azimuthal_stability):
         calls.append(("checkpoint", bond_index))
-        return {"bond_index": bond_index}
+        return {"bond_index": bond_index,
+                "resume_packet": f"checkpoints/bond_{bond_index:03d}/resume.json"}
 
     package = ModuleType("pyoomph")
     package.__path__ = []
@@ -362,16 +614,36 @@ def test_resume_skips_seed_selects_bound_polish_and_finishes_unchanged_checks(
     monkeypatch.setattr(paper_bubble, "_checkpoint_stationary_state", checkpoint)
     monkeypatch.setattr(paper_bubble, "_stationary_residual", lambda problem: 0.0)
     runner.create_run_manifest(tmp_path, {"purpose": "stationary resume software fixture only"})
-    restart = {"stage": {"kind": stage_kind, "bond_index": index, "bond": schedule[index]}}
-    summary = paper_bubble.run_model(case, tmp_path, azimuthal_stability=True, restart=restart)
+    restart = None if stage_kind == "fresh" else {
+        "stage": {"kind": stage_kind, "bond_index": index, "bond": schedule[index]}}
+    summary = paper_bubble.run_model(case, tmp_path, azimuthal_stability=True, restart=restart,
+                                     stop_after_bond_index=stop)
     polishes = [event for event in calls if isinstance(event, tuple) and event[0] == "polish"]
-    expected = schedule[index if stage_kind == "pending_polish" else index + 1:]
+    endpoint = len(schedule) - 1 if stop is None else stop
+    first = index + 1 if stage_kind == "completed_polish" else index
+    expected = schedule[first:endpoint + 1]
+    assert [event[1] for event in calls if isinstance(event, tuple) and event[0] == "checkpoint"] == list(
+        range(first, endpoint + 1))
     assert [event[1] for event in polishes] == expected
     assert [event[2] for event in polishes] == [0.5 if index == 0 and i == 0 else 1.0
                                              for i in range(len(expected))]
-    assert calls[:4] == ["output", "azimuthal_setup", "initialise", "load_verified"]
-    assert summary["bond"] == 1.56 and summary["completion_reached"] is True
+    assert calls[:4] == ["output", "azimuthal_setup", "initialise",
+                         "transient" if stage_kind == "fresh" else "load_verified"]
+    assert summary["bond"] == schedule[endpoint]
+    assert summary["completion_reached"] is (endpoint == len(schedule) - 1)
     assert all(summary["checks"].values()) and summary["stationary_residual_linf"] == 0.0
+    assert runner.exit_status(summary) == 0
+    if endpoint < len(schedule) - 1:
+        assert summary["checkpoint"] == "checkpoints/phase_final.dump"
+        assert summary["status"] == "phase_completed"
+        assert summary["scientific_status"] == "phase_checks_passed"
+        assert summary["phase_completion_reached"] is True
+        phase = summary["stationary_phase"]
+        assert phase["stop_after_bond_index"] == endpoint
+        assert phase["case_target_bond"] == 1.56 and phase["case_target_reached"] is False
+        assert phase["verified_checkpoint"]["bond_index"] == endpoint
+    else:
+        assert summary["checkpoint"] == "checkpoints/final.dump"
 
 
 def test_loaded_layout_refuses_missing_phase_phi_before_resumed_polish():

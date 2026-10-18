@@ -3,6 +3,13 @@
 ``--check`` validates the case and output custody without importing the native
 solver or creating output. Execution requires committed source and the pinned
 pyoomph distribution, and writes its manifest before the first progress event.
+
+``--stop-after-bond-index N`` ends an explicit finite-gas stationary phase
+after its verified checkpoint and original numerical checks. Exit zero then
+means that requested phase succeeded: ``status=phase_completed`` keeps
+``completion_reached=false`` until the case target is reached. Consumers must
+inspect the summary status and target flag. Partial phases write
+``checkpoints/phase_final.dump``; whole cases retain ``checkpoints/final.dump``.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from problems.paper_bubble import (
     PYOOMPH_COMMIT,
     read_case,
     stationary_bond_schedule,
+    stationary_stop_index,
 )
 
 MANIFEST = "run-manifest.json"
@@ -502,7 +510,7 @@ def append_progress(out: Path, payload: dict, *, first: bool = False) -> None:
 
 
 def run_model(case: dict, output_path: Path, *, azimuthal_stability: bool = False,
-              restart: dict | None = None) -> dict:
+              restart: dict | None = None, stop_after_bond_index: int | None = None) -> dict:
     """Import the native execution path only after the manifest and start event."""
     from problems.paper_bubble import run_model as execute
 
@@ -511,11 +519,21 @@ def run_model(case: dict, output_path: Path, *, azimuthal_stability: bool = Fals
         options["azimuthal_stability"] = True
     if restart is not None:
         options["restart"] = restart
+    if stop_after_bond_index is not None:
+        options["stop_after_bond_index"] = stop_after_bond_index
     return execute(case, output_path, **options)
 
 
 def exit_status(summary: Mapping) -> int:
-    return 0 if summary.get("status") == "completed" and summary.get("completion_reached") is True else 1
+    if summary.get("status") == "completed" and summary.get("completion_reached") is True:
+        return 0
+    if (summary.get("status") == "phase_completed"
+            and summary.get("phase_completion_reached") is True
+            and summary.get("completion_reached") is False
+            and summary.get("scientific_status") == "phase_checks_passed"
+            and summary.get("checks") and all(summary["checks"].values())):
+        return 0
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -527,6 +545,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="prepare azimuthal fields before initialisation for later mode analysis")
     parser.add_argument("--restart-from", type=Path,
                         help="verified stationary resume packet; always uses a new output directory")
+    parser.add_argument("--stop-after-bond-index", type=int,
+                        help="finish a finite stationary phase at this verified Bond-ladder checkpoint")
     return parser
 
 
@@ -540,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         case_path = options.case.expanduser().resolve(strict=True)
         raw_case = case_path.read_bytes()
         case = read_case(case_path)
+        stationary_stop_index(case, options.stop_after_bond_index)
         if case_path.read_bytes() != raw_case:
             raise ValueError("case changed during validation")
         out = validate_output_path(options.out) if options.out is not None else None
@@ -555,6 +576,7 @@ def main(argv: list[str] | None = None) -> int:
             restart = validate_restart(options.restart_from, case,
                 hashlib.sha256(raw_case).hexdigest(), component=component, environment=environment,
                 azimuthal_stability=options.azimuthal_stability)
+            stationary_stop_index(case, options.stop_after_bond_index, restart=restart)
         if options.check:
             print(json.dumps({"status": "checked", "case_id": case["case_id"],
                               "restart": restart}, allow_nan=False))
@@ -580,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
             "pyoomph": environment,
             "azimuthal_stability": options.azimuthal_stability,
         }
+        if options.stop_after_bond_index is not None:
+            manifest["stop_after_bond_index"] = options.stop_after_bond_index
         if restart is not None:
             manifest["restart"] = restart
             manifest["restart_from"] = {"path": restart["state"]["path"],
@@ -612,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
             execution_options["azimuthal_stability"] = True
         if restart is not None:
             execution_options["restart"] = restart
+        if options.stop_after_bond_index is not None:
+            execution_options["stop_after_bond_index"] = options.stop_after_bond_index
         summary = run_model(case, out, **execution_options)
         if not isinstance(summary, Mapping):
             raise TypeError("model execution must return a summary mapping")
@@ -619,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
         result = exit_status(summary)
         append_progress(out, {
             "event": "final", "case_id": case["case_id"],
-            "status": "completed" if result == 0 else "incomplete",
+            "status": summary["status"] if result == 0 else "incomplete",
             "exit_status": result, "summary": "summary.json",
             "wall_seconds": time.monotonic() - started,
         })

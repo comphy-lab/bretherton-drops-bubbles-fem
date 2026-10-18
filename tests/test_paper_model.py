@@ -1364,7 +1364,7 @@ def test_post_remesh_interpolation_requires_another_stationary_solve(confined_po
     assert record["trials"][0]["residual_linf"] == 1e-3
     assert record["trials"][1]["residual_linf"] == 0 and record["updates_total"] == 56
     assert [(trial["relaxation"], trial["remaining_updates"]) for trial in record["trials"]] == [
-        (0.5, 40), (0.5, 40)]
+        (0.5, 40), (1.0, 40)]
     assert record["trials"][1]["updates_total_before"] == 34
     assert record["trials"][1]["stage_updates_before"] == 0
     assert record["stage_updates"] == 22 and record["remeshes_total"] == 1
@@ -1380,7 +1380,7 @@ def test_failed_inversion_after_quality_remesh_consumes_its_existing_stage(
         paper_bubble.polish_confined_state(problem, case, tmp_path, "seed")
     record = json.loads((tmp_path / "polish/seed/polish.json").read_text())
     assert [(trial["relaxation"], trial["remaining_updates"]) for trial in record["trials"]] == [
-        (0.5, 40), (0.5, 40), (0.25, 39)]
+        (0.5, 40), (1.0, 40), (0.5, 39)]
     assert record["updates_total"] == 74 and record["stage_updates"] == 40
     assert record["remeshes_total"] == 2 and record["rollback_verified"] is True
 
@@ -1411,8 +1411,8 @@ def test_quality_remesh_stages_never_exceed_total_update_or_remesh_limits(
         assert record["rollback_verified"] is True
     assert record["updates_total"] == 160 and record["stage_updates"] == 40
     assert record["remeshes_total"] == problem.events.count("remesh_both_phases") == 3
-    assert all(trial["relaxation"] == 0.5 and trial["remaining_updates"] == 40
-               for trial in record["trials"])
+    assert [trial["relaxation"] for trial in record["trials"]] == [0.5, 1.0, 1.0, 1.0]
+    assert all(trial["remaining_updates"] == 40 for trial in record["trials"])
 
 
 def test_core_inversion_retry_never_exceeds_three_shared_remeshes(confined_polish_standin, tmp_path):
