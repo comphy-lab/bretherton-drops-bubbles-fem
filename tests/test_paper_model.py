@@ -18,23 +18,13 @@ from runners import run_paper_case as runner
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "runners" / "run_paper_case.py"
-PAPER_PROBLEMS = {"finite_gas_bubble", "bare_tube", "static_laplace"}
-PAPER_CASE_DIRS = (
-    ROOT / "validation" / "herradaEtAl_paper_model" / "cases",
-    ROOT / "verification" / "paper_model" / "cases",
-)
-
-
 @pytest.fixture
 def paper_case_path() -> Path:
-    candidates = []
-    for path in sorted(path for folder in PAPER_CASE_DIRS for path in folder.glob("*.json")):
-        case = json.loads(path.read_text(encoding="utf-8"))
-        if case.get("physics", {}).get("problem") in PAPER_PROBLEMS:
-            candidates.append(path)
-    assert candidates, "the paper model must provide a portable example case"
-    paper_bubble.read_case(candidates[0])
-    return candidates[0]
+    """Keep ordinary runner contracts independent of case filename ordering."""
+    path = ROOT / "validation/herradaEtAl_paper_model/cases/h15-bo1p56.json"
+    case = paper_bubble.read_case(path)
+    assert case["mesh"]["template"] == "PaperTwoPhaseMesh"
+    return path
 
 
 @pytest.fixture(autouse=True)
