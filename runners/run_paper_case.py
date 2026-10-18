@@ -10,6 +10,20 @@ means that requested phase succeeded: ``status=phase_completed`` keeps
 ``completion_reached=false`` until the case target is reached. Consumers must
 inspect the summary status and target flag. Partial phases write
 ``checkpoints/phase_final.dump``; whole cases retain ``checkpoints/final.dump``.
+
+``--corner-transition-from`` is an exclusive non-AZ mode with a private policy
+and its SHA-256. It loads a qualified original-template parent, changes only
+the declared numerical template, and requalifies at the same Bond index. Its
+reduced summary contains the five qualification observables, explicit lineage
+and a portable ``checkpoints/bond_NNN/state.dump`` packet; it does not promise
+``interface.csv``, ``phase_final.dump`` or the ordinary flow-analysis fields.
+The transition permits three total remesh attempts, including its one explicit
+remesh; later variant continuations retain the original per-polish budget.
+They require ``--qualified-parent-summary-sha256``. The ordinary restart path
+deliberately refuses pre-transition source inventories: use their retained
+pre-transition checkout for original-template resumes and pressure diagnostics.
+Without a restart, ``--check`` validates a case only and grants no native
+admission, including for a refined case that cannot start fresh.
 """
 
 from __future__ import annotations
@@ -52,6 +66,8 @@ METHOD_FILES = (
     "problems/paper_mesh.py",
     "pyproject.toml",
     "uv.lock",
+    "runners/paper_corner_transition.py",
+    "runners/paper_corner_source_contract.py",
 )
 RESUME_SCHEMA = "herrada-paper-stationary-resume-v1"
 PHYSICS_CONTRACT_NODES = {
@@ -339,7 +355,40 @@ def _physics_contract(source: bytes) -> str:
     return hashlib.sha256("\n".join(selected).encode()).hexdigest()
 
 
-def _parent_source_contract(parent: dict, current: dict) -> dict:
+def _corner_source_contract(parent_model: bytes, current_model: bytes, commit: str) -> str:
+    from runners.paper_corner_source_contract import SOURCE_AST_PAIR
+
+    parent_mesh = _git(ROOT, "show", f"{commit}:problems/paper_mesh.py")
+    current_mesh = (ROOT / "problems/paper_mesh.py").read_bytes()
+
+    def fingerprint(raw):
+        return hashlib.sha256(ast.dump(ast.parse(raw), include_attributes=False).encode()).hexdigest()
+
+    actual = tuple(fingerprint(raw) for raw in (parent_model, current_model, parent_mesh, current_mesh))
+    if actual != SOURCE_AST_PAIR:
+        raise ValueError("corner transition requires its exact closed old/new model and mesh AST pair")
+    tree = ast.parse(current_mesh)
+    tree.body = [node for node in tree.body
+                 if not isinstance(node, ast.ClassDef) or node.name != "PaperCornerRefinedMesh"]
+    if ast.dump(tree, include_attributes=False) != ast.dump(ast.parse(parent_mesh), include_attributes=False):
+        raise ValueError("corner transition changed an original mesh definition")
+    changed_nodes = {"validate_case", "_native_problem_types", "build_problem"}
+    for name in PHYSICS_CONTRACT_NODES - changed_nodes:
+        def named(raw, name=name):
+            for node in ast.parse(raw).body:
+                if getattr(node, "name", None) == name:
+                    return ast.dump(node, include_attributes=False)
+                if isinstance(node, ast.Assign) and any(
+                        isinstance(target, ast.Name) and target.id == name for target in node.targets):
+                    return ast.dump(node, include_attributes=False)
+            raise ValueError(f"missing protected stationary node: {name}")
+
+        if named(parent_model) != named(current_model):
+            raise ValueError(f"corner transition changed protected stationary code: {name}")
+    return hashlib.sha256("\n".join(actual).encode()).hexdigest()
+
+
+def _parent_source_contract(parent: dict, current: dict, *, corner_transition: bool = False) -> dict:
     component = parent.get("component", {})
     require_clean_source(component)
     commit = component["commit"]
@@ -349,8 +398,20 @@ def _parent_source_contract(parent: dict, current: dict) -> dict:
     if _git(ROOT, "merge-base", "--is-ancestor", commit, current["head"]) is None:
         raise ValueError("parent component must be a known committed ancestor of the current source")
     sources = component.get("sources", {})
-    if not isinstance(sources, dict) or set(sources) != set(current.get("sources", {})):
+    if not isinstance(sources, dict):
+        raise ValueError("parent method-file inventory must be an object")  # noqa: TRY004
+    added = {"runners/paper_corner_transition.py", "runners/paper_corner_source_contract.py"}
+    expected = set(sources) | added if corner_transition else set(sources)
+    if expected != set(current.get("sources", {})):
         raise ValueError("parent method-file inventory differs from the current source")
+    if corner_transition:
+        for relative, record in current["sources"].items():
+            source = _git(ROOT, "show", f"{current['head']}:{relative}")
+            digest = hashlib.sha256(source).hexdigest() if source is not None else None
+            if (not digest or record.get("committed_matches") is not True
+                    or record.get("sha256") != digest or record.get("committed_sha256") != digest
+                    or sha256_file(ROOT / relative) != digest):
+                raise ValueError(f"transition current method bytes are not established by Git: {relative}")
     for relative, record in sources.items():
         source = _git(ROOT, "show", f"{commit}:{relative}")
         digest = hashlib.sha256(source).hexdigest() if source is not None else None
@@ -358,22 +419,30 @@ def _parent_source_contract(parent: dict, current: dict) -> dict:
                 or digest is None or record.get("sha256") != digest
                 or record.get("committed_sha256") != digest):
             raise ValueError(f"parent method bytes are not established by Git: {relative}")
-        if (relative not in {"runners/run_paper_case.py", "problems/paper_bubble.py"}
+        mutable = {"runners/run_paper_case.py", "problems/paper_bubble.py"}
+        if corner_transition:
+            mutable.add("problems/paper_mesh.py")
+        if (relative not in mutable
                 and current["sources"][relative].get("sha256") != digest):
             raise ValueError(f"stationary restart changed a supporting method: {relative}")
     parent_model = _git(ROOT, "show", f"{commit}:problems/paper_bubble.py")
     current_model = (ROOT / "problems/paper_bubble.py").read_bytes()
     contract = _physics_contract(parent_model)
-    if contract != _physics_contract(current_model):
+    if corner_transition:
+        contract = _corner_source_contract(parent_model, current_model, commit)
+    elif contract != _physics_contract(current_model):
         raise ValueError("stationary restart changed the equations, layout or bounded polish")
     return {"schema": "herrada-stationary-physics-layout-v1", "parent_commit": commit,
             "current_commit": current["commit"], "physics_ast_sha256": contract,
-            "unchanged_nodes": sorted(PHYSICS_CONTRACT_NODES),
+            "corner_transition": corner_transition,
+            "unchanged_nodes": sorted(PHYSICS_CONTRACT_NODES - (
+                {"validate_case", "_native_problem_types", "build_problem"} if corner_transition else set())),
             "scope": "stationary orchestration only; no dynamic continuation claim"}
 
 
 def validate_restart(packet_path: Path, case: dict, case_sha256: str, *,
-                     component: dict, environment: dict, azimuthal_stability: bool) -> dict:
+                     component: dict, environment: dict, azimuthal_stability: bool,
+                     corner_transition: bool = False) -> dict:
     """Bind an incomplete parent without fabricating its final completion.
 
     A packet describes either a retained pre-polish memory snapshot or one of
@@ -409,7 +478,7 @@ def validate_restart(packet_path: Path, case: dict, case_sha256: str, *,
             or parent_environment["native_core"]["sha256"] != environment["native_core"]["sha256"]
             or parent_environment.get("url") != environment.get("url")):
         raise ValueError("restart native-core bytes or source authority differ from the parent")
-    compatibility = _parent_source_contract(parent, component)
+    compatibility = _parent_source_contract(parent, component, corner_transition=corner_transition)
     state = _bound_file(packet.get("state"), packet_path.parent)
     runtime = parent_path.parent
     if not state.is_relative_to(runtime):
@@ -510,11 +579,16 @@ def append_progress(out: Path, payload: dict, *, first: bool = False) -> None:
 
 
 def run_model(case: dict, output_path: Path, *, azimuthal_stability: bool = False,
-              restart: dict | None = None, stop_after_bond_index: int | None = None) -> dict:
+              restart: dict | None = None, stop_after_bond_index: int | None = None,
+              corner_transition: dict | None = None) -> dict:
     """Import the native execution path only after the manifest and start event."""
     from problems.paper_bubble import run_model as execute
 
     options = {}
+    if corner_transition is not None:
+        from runners.paper_corner_transition import execute_transition
+
+        return execute_transition(case, output_path, corner_transition)
     if azimuthal_stability:
         options["azimuthal_stability"] = True
     if restart is not None:
@@ -545,6 +619,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="prepare azimuthal fields before initialisation for later mode analysis")
     parser.add_argument("--restart-from", type=Path,
                         help="verified stationary resume packet; always uses a new output directory")
+    parser.add_argument("--corner-transition-from", type=Path,
+                        help="qualified original-template packet for a same-Bond numerical transition")
+    parser.add_argument("--corner-transition-policy", type=Path,
+                        help="private policy binding the exact parent, cases, source and environment")
+    parser.add_argument("--corner-transition-policy-sha256",
+                        help="independently bound SHA-256 of the private transition policy")
+    parser.add_argument("--qualified-parent-summary-sha256",
+                        help="required canonical qualified summary digest for refined-variant restarts")
     parser.add_argument("--stop-after-bond-index", type=int,
                         help="finish a finite stationary phase at this verified Bond-ladder checkpoint")
     return parser
@@ -564,22 +646,55 @@ def main(argv: list[str] | None = None) -> int:
         if case_path.read_bytes() != raw_case:
             raise ValueError("case changed during validation")
         out = validate_output_path(options.out) if options.out is not None else None
-        if options.check and options.restart_from is None:
-            print(json.dumps({"status": "checked", "case_id": case["case_id"]}))
+        from runners.paper_corner_transition import (
+            CORNER_TEMPLATE,
+            prepare_transition,
+            validate_variant_parent,
+        )
+
+        is_corner = case["mesh"]["template"] == CORNER_TEMPLATE
+        transition_requested = options.corner_transition_from is not None
+        if transition_requested:
+            if (not is_corner or options.restart_from is not None or options.azimuthal_stability
+                    or options.qualified_parent_summary_sha256 is not None
+                    or options.corner_transition_policy is None
+                    or options.corner_transition_policy_sha256 is None):
+                raise ValueError("corner transition requires its exclusive policy-bound, non-AZ mode")
+        elif options.corner_transition_policy is not None or options.corner_transition_policy_sha256 is not None:
+            raise ValueError("corner policy options require --corner-transition-from")
+        if options.qualified_parent_summary_sha256 is not None and (not is_corner or options.restart_from is None):
+            raise ValueError("qualified variant summary requires a refined-variant restart")
+        if is_corner and options.restart_from is not None and options.qualified_parent_summary_sha256 is None:
+            raise ValueError("refined-variant restart requires --qualified-parent-summary-sha256")
+        if options.check and options.restart_from is None and not transition_requested:
+            print(json.dumps({"status": "checked", "case_id": case["case_id"],
+                              "scope": "case_only", "native_admission": False}))
             return 0
         component = component_revision()
         require_clean_source(component)
         environment = pyoomph_revision()
         require_pinned_environment(environment)
         restart = None
+        transition = None
+        corner_lineage = None
+        if transition_requested:
+            transition = prepare_transition(options.corner_transition_from, options.corner_transition_policy,
+                options.corner_transition_policy_sha256, case, hashlib.sha256(raw_case).hexdigest(),
+                component=component, environment=environment, stop_index=options.stop_after_bond_index)
+            corner_lineage = transition["lineage"]
         if options.restart_from is not None:
             restart = validate_restart(options.restart_from, case,
                 hashlib.sha256(raw_case).hexdigest(), component=component, environment=environment,
                 azimuthal_stability=options.azimuthal_stability)
             stationary_stop_index(case, options.stop_after_bond_index, restart=restart)
+            if is_corner:
+                corner_lineage = validate_variant_parent(restart, case,
+                    hashlib.sha256(raw_case).hexdigest(), options.qualified_parent_summary_sha256)
+        if is_corner and transition is None and restart is None:
+            raise ValueError("refined variant requires its qualified transition or variant parent")
         if options.check:
             print(json.dumps({"status": "checked", "case_id": case["case_id"],
-                              "restart": restart}, allow_nan=False))
+                              "restart": restart, "corner_transition": transition}, allow_nan=False))
             return 0
         runner_record = {"path": str(Path(__file__).resolve()),
                          "sha256": sha256_file(Path(__file__))}
@@ -604,6 +719,11 @@ def main(argv: list[str] | None = None) -> int:
         }
         if options.stop_after_bond_index is not None:
             manifest["stop_after_bond_index"] = options.stop_after_bond_index
+        if corner_lineage is not None:
+            manifest["corner_lineage"] = corner_lineage
+            manifest["qualified_parent_summary_sha256"] = options.qualified_parent_summary_sha256
+        if transition is not None:
+            manifest["corner_transition"] = transition
         if restart is not None:
             manifest["restart"] = restart
             manifest["restart_from"] = {"path": restart["state"]["path"],
@@ -632,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
         append_progress(out, {"event": "start", "case_id": case["case_id"],
                               "azimuthal_stability": options.azimuthal_stability}, first=True)
         execution_options = {}
+        if transition is not None:
+            execution_options["corner_transition"] = transition
         if options.azimuthal_stability:
             execution_options["azimuthal_stability"] = True
         if restart is not None:
@@ -641,6 +763,8 @@ def main(argv: list[str] | None = None) -> int:
         summary = run_model(case, out, **execution_options)
         if not isinstance(summary, Mapping):
             raise TypeError("model execution must return a summary mapping")
+        if corner_lineage is not None:
+            summary = {**summary, "corner_lineage": corner_lineage}
         _exclusive_json(out / "summary.json", summary)
         result = exit_status(summary)
         append_progress(out, {

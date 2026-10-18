@@ -126,7 +126,9 @@ def validate_case(case: dict) -> dict:
     if kind == "static_laplace" and (numbers["bond"] != 0 or numbers["ca_in"] != 0):
         errors.append("static_laplace requires bond=ca_in=0")
     expected_mesh = "PaperTubeMesh" if kind == "bare_tube" else "PaperTwoPhaseMesh"
-    if mesh.get("template") != expected_mesh:
+    if mesh.get("template") != expected_mesh and not (
+        kind == "finite_gas_bubble" and mesh.get("template") == "PaperCornerRefinedMesh"
+    ):
         errors.append("mesh.template must be " + expected_mesh)
     _number(mesh, "bulk_resolution", errors, positive=True)
     film = _number(mesh, "film_elements", errors, positive=True)
@@ -283,7 +285,7 @@ def _native_problem_types():
         AssignZetaCoordinatesByEulerianCoordinate,
     )
 
-    from .paper_mesh import PaperTubeMesh, PaperTwoPhaseMesh
+    from .paper_mesh import PaperCornerRefinedMesh, PaperTubeMesh, PaperTwoPhaseMesh
 
     class StaticPressurePort(InterfaceEquations):
         """Prescribe static pressure by cancelling the normal viscous flux."""
@@ -307,7 +309,7 @@ def _native_problem_types():
     class PaperBubbleProblem(Problem):
         """Finite gas, static-pressure fields and a frame pinned to the front tip."""
 
-        def __init__(self, case, *, initial_bond=None):
+        def __init__(self, case, *, initial_bond=None, corner_refinement_active=True):
             super().__init__()
             self.case = validate_case(case)
             self.geometry = case_geometry(case)
@@ -316,13 +318,19 @@ def _native_problem_types():
             self.bond = float(case["physics"]["bond"] if initial_bond is None else initial_bond)
             self.newton_solver_tolerance = float(case["tolerances"]["newton"])
             self.ignore_command_line = True
+            self._corner_refinement_active = corner_refinement_active
+            self.corner_remesh_attempts = 0
+            self._corner_transition_active = False
 
         def define_problem(self):
             self.set_coordinate_system("axisymmetric")
             p = self.case["physics"]
             geom = self.geometry
             bare = p["problem"] == "bare_tube"
-            self.add_mesh(PaperTubeMesh() if bare else PaperTwoPhaseMesh())
+            self._paper_mesh_template = (PaperTubeMesh() if bare else
+                PaperCornerRefinedMesh(active=self._corner_refinement_active)
+                if self.case["mesh"]["template"] == "PaperCornerRefinedMesh" else PaperTwoPhaseMesh())
+            self.add_mesh(self._paper_mesh_template)
             ca = self.define_global_parameter(Ca_in=float(p["ca_in"]))
             bo = self.define_global_parameter(Bo=self.bond)
             if bare:
@@ -397,6 +405,26 @@ def _native_problem_types():
         def observable(self, name, domain="liquid"):
             return float(self.get_mesh(domain).evaluate_observable(name))
 
+        def activate_corner_refinement(self):
+            template = self._paper_mesh_template._get_template()
+            if not isinstance(template, PaperCornerRefinedMesh):
+                raise TypeError("corner transition requires its declared mesh variant")
+            template.corner_refinement_active = True
+            # Later native reloads can clone the registered handle's Python config.
+            self._paper_mesh_template.corner_refinement_active = True
+
+        def force_remesh(self, only_domains=None, num_adapt=None, interpolator=None):
+            if self.case["mesh"]["template"] == "PaperCornerRefinedMesh":
+                template = self._paper_mesh_template._get_template()
+                if not template.corner_refinement_active:
+                    raise RuntimeError("corner remeshing requires explicit grading activation")
+                if self._corner_transition_active and self.corner_remesh_attempts >= 3:
+                    raise RuntimeError("corner transition exhausted three remesh attempts")
+                # Failed or no-op attempts remain spent across native snapshot loads.
+                self.corner_remesh_attempts += 1
+            return super().force_remesh(only_domains=only_domains, num_adapt=num_adapt,
+                                       interpolator=interpolator)
+
         def frame_speed(self):
             if self.case["physics"]["problem"] == "bare_tube":
                 return float(self.case["physics"]["frame_speed"])
@@ -410,15 +438,18 @@ def _native_problem_types():
     return PaperBubbleProblem, StaticPressurePort
 
 
-def build_problem(case, *, initial_bond=None):
+def build_problem(case, *, initial_bond=None, corner_refinement_active=True):
     """Construct the model; native compilation begins only at initialise()."""
     case = validate_case(case)
+    if type(corner_refinement_active) is not bool:
+        raise ValueError("corner refinement activation must be boolean")
     if initial_bond is not None and (
         isinstance(initial_bond, bool) or not isinstance(initial_bond, (int, float))
         or not math.isfinite(initial_bond) or not 0 <= initial_bond <= case["physics"]["bond"]
     ):
         raise ValueError("initial_bond must be finite and lie between zero and the case Bond number")
-    return _native_problem_types()[0](case, initial_bond=initial_bond)
+    options = {} if corner_refinement_active else {"corner_refinement_active": False}
+    return _native_problem_types()[0](case, initial_bond=initial_bond, **options)
 
 
 def _stationary_residual(problem):
@@ -897,6 +928,18 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None,
     p, solve, tol = case["physics"], case["solve"], case["tolerances"]
     if not (output / "run-manifest.json").is_file():
         raise ValueError("runner manifest must precede native execution")
+    corner_variant = case["mesh"]["template"] == "PaperCornerRefinedMesh"
+    if corner_variant:
+        from runners.paper_corner_transition import validate_variant_parent
+        from runners.run_paper_case import _read_json
+
+        manifest = _read_json(output / "run-manifest.json")
+        if restart is None or manifest.get("restart") != restart:
+            raise ValueError("refined variant requires its manifest-bound qualified parent")
+        lineage = validate_variant_parent(restart, case, manifest["case_sha256"],
+                                         manifest.get("qualified_parent_summary_sha256"))
+        if lineage != manifest.get("corner_lineage"):
+            raise ValueError("refined variant manifest differs from its parent lineage")
     route = []
     stage_checkpoint = None
     with build_problem(case, initial_bond=solve["initial_bond"]) as problem:
@@ -909,7 +952,12 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None,
         schedule = stationary_bond_schedule(case)
         start_index = 0
         if restart is not None:
+            if corner_variant:
+                validate_variant_parent(restart, case, manifest["case_sha256"],
+                                        manifest.get("qualified_parent_summary_sha256"))
             _load_stationary_restart(problem, case, output, restart, azimuthal_stability)
+            if corner_variant and not problem._paper_mesh_template._get_template().corner_refinement_active:
+                raise ValueError("restart lost its declared corner grading")
             start_index = restart["stage"]["bond_index"]
             route.append({"restart": restart["stage"]})
             if restart["stage"]["kind"] == "pending_polish":
@@ -1018,6 +1066,11 @@ def run_model(case, output, *, azimuthal_stability=False, restart=None,
             scientific_status=("phase_checks_passed" if partial_phase else "checks_passed")
                               if passed else "checks_failed",
             checkpoint=str(destination.relative_to(output)))
+        if corner_variant:
+            summary.update(corner_refinement_active=
+                problem._paper_mesh_template._get_template().corner_refinement_active,
+                corner_remesh_attempts=problem.corner_remesh_attempts,
+                corner_lineage=lineage)
         if stop_after_bond_index is not None:
             summary.update(phase_completion_reached=passed,
                 stationary_phase={"stop_after_bond_index": stop_index,

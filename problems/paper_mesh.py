@@ -107,3 +107,33 @@ class PaperTubeMesh(GmshTemplate):
         self.line(upper_wall, upper_axis, name="upper")
         self.line(upper_axis, lower_axis, name="axis")
         self.plane_surface(*TUBE_BOUNDARIES, name="liquid")
+
+
+class PaperCornerRefinedMesh(PaperTwoPhaseMesh):
+    """A declared local sizing variant with the original geometry and film law.
+
+    The corner target is one quarter of the bulk size, grading back to that
+    bulk size within twice the bulk size. Disabling the variant reproduces
+    the original sizing while a validated parent state is loaded.
+    """
+
+    def __init__(self, *, active=True):
+        super().__init__()
+        if type(active) is not bool:
+            raise ValueError("corner refinement activation must be boolean")
+        self.corner_refinement_active = active
+
+    def define_geometry(self):
+        super().define_geometry()
+        if self.corner_refinement_active:
+            self.gmsh_options["Mesh.MeshSizeMin"] = min(
+                self.gmsh_options["Mesh.MeshSizeMin"], self.default_resolution / 8)
+
+    def _graded_size(self, dim, tag, x, y, z, *_ignored):
+        original = super()._graded_size(dim, tag, x, y, z, *_ignored)
+        if not self.corner_refinement_active:
+            return original
+        bulk = self.default_resolution
+        distance = math.hypot(x - self.get_problem().geometry.r_tube, y)
+        corner = bulk / 4 + (3 * bulk / 4) * min(1, distance / (2 * bulk))
+        return min(original, corner)
