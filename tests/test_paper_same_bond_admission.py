@@ -61,6 +61,8 @@ def sync(f):
             "packet",
             "summary",
             "parent_attempt_root",
+            "attempt",
+            "output_identity",
             "output",
             "transfer",
             "polish",
@@ -189,7 +191,7 @@ def contract(tmp_path, monkeypatch):
         "packet": {},
         "summary": {},
         "parent_attempt_root": str(parent.parent),
-        "output": str(tmp_path / "new-output"),
+        "output": str(tmp_path / "new-runs/attempts/attempt-0001/runtime"),
         "budget": {},
         "transfer": "native_remesher_default_interpolator",
         "polish": {"method": "single-entry-no-recovery", "relaxation": 0.75},
@@ -207,6 +209,50 @@ def contract(tmp_path, monkeypatch):
         "prior_expenditure": [prior],
         "historical_totals": totals,
         "not_after_utc": policy["not_after_utc"],
+    }
+    new_attempt = Path(policy["output"]).parent
+    for name in ("base", "segments"):
+        (new_attempt / name).mkdir(parents=True, exist_ok=True)
+    environment["interpreter"] = {"executable": "/synthetic/python"}
+    env_record = write(
+        tmp_path / "environment.json",
+        {
+            "schema": "pyoomph-environment-v1",
+            "compatible": True,
+            "pyoomph": {
+                "resolved_commit": action.model.PYOOMPH_COMMIT,
+                "locked_commit": action.model.PYOOMPH_COMMIT,
+                "core_sha256": "b" * 64,
+            },
+            "interpreter": {"path": "/synthetic/python"},
+        },
+    )
+    launch_record = write(
+        tmp_path / "launch.json",
+        {
+            "schema": "pyoomph-run-manifest-v1",
+            "case": case_record,
+            "case_id": case["case_id"],
+            "fem_commit": component["head"],
+            "pyoomph_commit": action.model.PYOOMPH_COMMIT,
+            "core_sha256": "b" * 64,
+            "runner": {"path": str(action.ROOT / action.DRIVER), "sha256": "c" * 64},
+            "environment_receipt": env_record,
+        },
+    )
+    policy["attempt"] = write(
+        new_attempt / "attempt.json",
+        {
+            "schema": "pyoomph-attempt-v1",
+            "attempt_id": new_attempt.name,
+            "created_at": "2026-01-01T00:00:00Z",
+            "manifest": launch_record,
+        },
+    )
+    policy["output_identity"] = {
+        "mode": "absent",
+        "parent": action.directory_identity(new_attempt),
+        "directory": None,
     }
     f = SimpleNamespace(
         case=case,
@@ -258,6 +304,38 @@ def contract(tmp_path, monkeypatch):
 
 def checked(f):
     return action.admit(f.policy_record, component=f.component, environment=f.environment)
+
+
+def rebind_attempt(f, *, attempt=None, launch=None, receipt=None, path=None):
+    """Rehash every enclosing record after one deliberate metadata change."""
+    old_path = Path(f.policy["attempt"]["path"])
+    attempt = action.read_object(old_path) if attempt is None else attempt
+    launch_path = Path(attempt["manifest"]["path"])
+    launch = action.read_object(launch_path) if launch is None else launch
+    receipt_path = Path(launch["environment_receipt"]["path"])
+    receipt = action.read_object(receipt_path) if receipt is None else receipt
+    launch["environment_receipt"] = write(receipt_path, receipt)
+    attempt["manifest"] = write(launch_path, launch)
+    f.policy["attempt"] = write(old_path if path is None else path, attempt)
+    return sync(f)
+
+
+def fresh_standard_attempt(f, directory=None):
+    """Move only the proposed attempt; retain action/grant and spent ledger."""
+    old = Path(f.policy["attempt"]["path"])
+    directory = old.parent.with_name("attempt-0002") if directory is None else directory
+    for name in ("base", "segments"):
+        (directory / name).mkdir(parents=True)
+    attempt = action.read_object(old)
+    attempt["attempt_id"] = directory.name
+    f.policy["attempt"] = write(directory / "attempt.json", attempt)
+    f.policy["output"] = str(directory / "runtime")
+    f.policy["output_identity"] = {
+        "mode": "absent",
+        "parent": action.directory_identity(directory),
+        "directory": None,
+    }
+    return sync(f)
 
 
 def test_partial_completed_parent_is_accepted_without_consuming_or_mutating(contract):
@@ -378,22 +456,33 @@ def test_bad_json_is_a_clean_refusal(contract, raw):
 
 
 @pytest.mark.parametrize("target", ["source", "parent", "occupied", "alias", "relative"])
-def test_output_boundaries(contract, target):
+def test_output_boundaries(contract, target, monkeypatch):
     f = contract
     if target == "source":
-        f.policy["output"] = str(action.ROOT / "new")
+        synthetic_root = f.policy_path.parent / "synthetic-source"
+        monkeypatch.setattr(action, "ROOT", synthetic_root)
+        fresh_standard_attempt(f, synthetic_root / "runs/attempts/attempt-0002")
+        attempt = action.read_object(Path(f.policy["attempt"]["path"]))
+        launch = action.read_object(Path(attempt["manifest"]["path"]))
+        launch["runner"]["path"] = str(synthetic_root / action.DRIVER)
+        rebind_attempt(f, launch=launch)
+        message = "output must be separate from source and the entire prior attempt"
     elif target == "parent":
-        f.policy["output"] = str(f.parent.parent / "elsewhere")
+        fresh_standard_attempt(f, f.parent.parent / "nested/attempts/attempt-0002")
+        message = "output must be separate from source and the entire prior attempt"
     elif target == "occupied":
         Path(f.policy["output"]).mkdir()
+        message = "absent output identity was reused"
     elif target == "relative":
         f.policy["output"] = "relative"
+        message = "paths must be canonical absolute paths"
     else:
         alias = f.parent.parent.parent / "alias"
         alias.symlink_to(f.parent.parent, target_is_directory=True)
         f.policy["output"] = str(alias / "new")
+        message = "path aliases and symlinks are forbidden"
     sync(f)
-    with pytest.raises(ValueError):
+    with pytest.raises(action.Refusal, match=message):
         checked(f)
 
 
@@ -517,10 +606,15 @@ def test_lifecycle_lower_floor_refused_before_claim(contract, key):
 
 
 def test_missing_output_parent_refused_without_spend(contract):
-    contract.policy["output"] = str(contract.policy_path.parent / "missing" / "output")
-    sync(contract)
-    with pytest.raises((ValueError, OSError)):
-        checked(contract)
+    declaration = checked(contract)
+    directory = Path(contract.policy["output"]).parent
+    directory.rename(directory.with_name("retained-attempt"))
+    with pytest.raises(FileNotFoundError, match="attempt-0001"):
+        action.claim_output(
+            Path(contract.policy["output"]),
+            declaration["policy"]["output_identity"],
+            {},
+        )
     assert list((contract.ledger / "actions").iterdir()) == []
 
 
@@ -572,3 +666,297 @@ m.undo()
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("damage", ["missing_case", "missing_out", "wrong_case", "wrong_out"])
+def test_execute_selectors_refuse_before_dispatch(contract, monkeypatch, damage):
+    f = contract
+    monkeypatch.setattr(
+        action, "execute", lambda *a, **k: pytest.fail("selectors reached dispatch")
+    )
+    args = [
+        "--policy",
+        str(f.policy_path),
+        "--policy-sha256",
+        f.policy_record["sha256"],
+        "--execute",
+        "--admission",
+        "/unused",
+        "--admission-sha256",
+        "0" * 64,
+    ]
+    if damage != "missing_case":
+        args += [f.policy["case"]["path"] if damage != "wrong_case" else str(f.policy_path)]
+    if damage != "missing_out":
+        args += [
+            "--out",
+            f.policy["output"] if damage != "wrong_out" else str(f.policy_path.parent / "wrong"),
+        ]
+    assert action.main(args) == 2
+    assert list((f.ledger / "actions").iterdir()) == []
+
+
+def test_standard_precreated_runtime_check_is_readonly(contract):
+    f = contract
+    output = Path(f.policy["output"])
+    output.mkdir()
+    f.policy["output_identity"] = {
+        "mode": "precreated_empty",
+        "parent": action.directory_identity(output.parent),
+        "directory": action.directory_identity(output, timestamps=True),
+    }
+    sync(f)
+    before = output.stat()
+    assert (
+        action.main(
+            [
+                f.policy["case"]["path"],
+                "--out",
+                str(output),
+                "--policy",
+                str(f.policy_path),
+                "--policy-sha256",
+                f.policy_record["sha256"],
+                "--check",
+            ]
+        )
+        == 0
+    )
+    assert not list(output.iterdir()) and output.stat().st_ino == before.st_ino
+
+
+def test_changed_runtime_identity_and_foreign_attempt_refused(contract):
+    f = contract
+    output = Path(f.policy["output"])
+    output.mkdir()
+    f.policy["output_identity"] = {
+        "mode": "precreated_empty",
+        "parent": action.directory_identity(output.parent),
+        "directory": action.directory_identity(output, timestamps=True),
+    }
+    sync(f)
+    output.rename(output.with_name("old-runtime"))
+    output.mkdir()
+    with pytest.raises(
+        action.Refusal, match="helper runtime is occupied/reused or its identity changed"
+    ):
+        checked(f)
+
+
+def test_correct_execute_selectors_bind_dispatch(contract, monkeypatch):
+    f = contract
+    seen = []
+    monkeypatch.setattr(action, "execute", lambda d, a: seen.append((d, a)))
+    assert (
+        action.main(
+            [
+                f.policy["case"]["path"],
+                "--out",
+                f.policy["output"],
+                "--policy",
+                str(f.policy_path),
+                "--policy-sha256",
+                f.policy_record["sha256"],
+                "--execute",
+                "--admission",
+                "/bound-later",
+                "--admission-sha256",
+                "d" * 64,
+            ]
+        )
+        == 0
+    )
+    assert len(seen) == 1 and seen[0][0]["policy"]["case"] == f.policy["case"]
+    assert not Path(f.policy["output"]).exists()
+
+
+@pytest.mark.parametrize("damage", ["occupied", "unowned", "foreign_attempt"])
+def test_standard_runtime_rejects_foreign_or_unowned_data(contract, damage, monkeypatch):
+    f = contract
+    out = Path(f.policy["output"])
+    out.mkdir()
+    if damage == "occupied":
+        (out / "owned.txt").write_text("retain")
+    f.policy["output_identity"] = {
+        "mode": "precreated_empty",
+        "parent": action.directory_identity(out.parent),
+        "directory": action.directory_identity(out, timestamps=True),
+    }
+    if damage == "unowned":
+        uid = action.os.geteuid()
+        monkeypatch.setattr(action.os, "geteuid", lambda: uid + 1)
+        message = "attempt/output directory is not owned by the current user"
+    elif damage == "occupied":
+        message = "helper runtime is occupied/reused or its identity changed"
+    if damage == "foreign_attempt":
+        other = out.parent.parent / "foreign"
+        other.mkdir()
+        (other / "base").mkdir()
+        (other / "segments").mkdir()
+        data = action.read_object(Path(f.policy["attempt"]["path"]))
+        data["attempt_id"] = "foreign"
+        f.policy["attempt"] = write(other / "attempt.json", data)
+        f.policy["output_identity"]["parent"] = action.directory_identity(other)
+        message = "output must be this exact standard attempt runtime"
+    sync(f)
+    before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+    with pytest.raises(action.Refusal, match=message):
+        checked(f)
+    assert before == {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+    assert list((f.ledger / "actions").iterdir()) == []
+
+
+def test_attempt_hash_damage_is_independent_of_runtime_identity(contract):
+    f = contract
+    checked(f)
+    f.policy["attempt"]["sha256"] = "0" * 64
+    sync(f)
+    with pytest.raises(action.Refusal, match="bound input bytes changed"):
+        checked(f)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "schema",
+        "case",
+        "case_id",
+        "fem_commit",
+        "pyoomph_commit",
+        "core_sha256",
+        "runner.path",
+        "runner.sha256",
+    ],
+)
+def test_each_launch_binding_refuses_independently(contract, field):
+    f = contract
+    checked(f)
+    attempt = action.read_object(Path(f.policy["attempt"]["path"]))
+    launch = action.read_object(Path(attempt["manifest"]["path"]))
+    if field == "case":
+        launch["case"] = write(f.policy_path.with_name("foreign-case.json"), f.case)
+    elif field.startswith("runner."):
+        launch["runner"][field.split(".")[1]] = "foreign"
+    else:
+        launch[field] = "foreign"
+    rebind_attempt(f, launch=launch)
+    with pytest.raises(
+        action.Refusal,
+        match="attempt launch manifest differs from exact case/source/driver/environment",
+    ):
+        checked(f)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["schema", "compatible", "resolved_commit", "locked_commit", "core_sha256", "interpreter"],
+)
+def test_each_environment_binding_refuses_independently(contract, field):
+    f = contract
+    checked(f)
+    attempt = action.read_object(Path(f.policy["attempt"]["path"]))
+    launch = action.read_object(Path(attempt["manifest"]["path"]))
+    receipt = action.read_object(Path(launch["environment_receipt"]["path"]))
+    if field in {"resolved_commit", "locked_commit", "core_sha256"}:
+        receipt["pyoomph"][field] = "foreign"
+    elif field == "interpreter":
+        receipt["interpreter"]["path"] = "/synthetic/other-python"
+    else:
+        receipt[field] = False if field == "compatible" else "foreign"
+    rebind_attempt(f, receipt=receipt)
+    with pytest.raises(
+        action.Refusal,
+        match="attempt environment receipt differs from selected interpreter/core pin",
+    ):
+        checked(f)
+
+
+@pytest.mark.parametrize("field", ["pyoomph", "interpreter"])
+@pytest.mark.parametrize("value", [None, [], "malformed"])
+def test_environment_subobjects_refuse_cleanly_in_admission_and_cli(contract, field, value, capsys):
+    f = contract
+    checked(f)
+    attempt = action.read_object(Path(f.policy["attempt"]["path"]))
+    launch = action.read_object(Path(attempt["manifest"]["path"]))
+    receipt = action.read_object(Path(launch["environment_receipt"]["path"]))
+    receipt[field] = value
+    rebind_attempt(f, receipt=receipt)
+    message = "attempt environment pyoomph/interpreter records must be objects"
+    with pytest.raises(action.Refusal, match=message):
+        checked(f)
+    assert (
+        action.main(
+            [
+                "--policy",
+                str(f.policy_path),
+                "--policy-sha256",
+                f.policy_record["sha256"],
+                "--check",
+            ]
+        )
+        == 2
+    )
+    error = capsys.readouterr().err
+    assert error.strip() == "Refusal: " + message
+
+
+@pytest.mark.parametrize(
+    "value,message",
+    [
+        ("malformed", "attempt creation timestamp is malformed"),
+        ("2026-01-01T00:00:00", "attempt creation timestamp is not a past UTC instant"),
+        ("2026-01-01T00:00:00+01:00", "attempt creation timestamp is not a past UTC instant"),
+        ("9999-01-01T00:00:00Z", "attempt creation timestamp is not a past UTC instant"),
+    ],
+)
+def test_attempt_timestamps_refuse_independently(contract, value, message):
+    f = contract
+    checked(f)
+    attempt = action.read_object(Path(f.policy["attempt"]["path"]))
+    attempt["created_at"] = value
+    rebind_attempt(f, attempt=attempt)
+    with pytest.raises(action.Refusal, match=message):
+        checked(f)
+
+
+@pytest.mark.parametrize("directory", ["base", "segments"])
+def test_attempt_history_refuses_independently(contract, directory):
+    f = contract
+    checked(f)
+    (Path(f.policy["attempt"]["path"]).parent / directory / "history").write_text("retain")
+    rebind_attempt(f)
+    with pytest.raises(
+        action.Refusal, match="standard attempt already contains run/segment history"
+    ):
+        checked(f)
+
+
+def test_attempt_parent_identity_refuses_independently(contract):
+    f = contract
+    checked(f)
+    f.policy["output_identity"]["parent"]["inode"] += 1
+    sync(f)
+    with pytest.raises(action.Refusal, match="attempt directory identity changed"):
+        checked(f)
+
+
+@pytest.mark.parametrize("field", ["filename", "attempt_id", "layout", "schema"])
+def test_attempt_layout_refuses_independently(contract, field):
+    f = contract
+    checked(f)
+    old = Path(f.policy["attempt"]["path"])
+    attempt = action.read_object(old)
+    if field == "filename":
+        path = old.with_name("foreign.json")
+    elif field == "layout":
+        directory = f.policy_path.parent / "not-attempts" / old.parent.name
+        fresh_standard_attempt(f, directory)
+        path = directory / "attempt.json"
+    else:
+        attempt["attempt_id" if field == "attempt_id" else "schema"] = "foreign"
+        path = old
+    rebind_attempt(f, attempt=attempt, path=path)
+    with pytest.raises(
+        action.Refusal, match="attempt identity/path differs from standard helper contract"
+    ):
+        checked(f)

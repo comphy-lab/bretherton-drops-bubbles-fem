@@ -30,7 +30,7 @@ from problems import paper_bubble as model
 from runners import paper_corner_transition as corner
 from runners import run_paper_case as runner
 
-SCHEMA = "herrada-same-bond-remesh-v1"
+SCHEMA = "herrada-same-bond-remesh-v2"
 DRIVER = "runners/paper_same_bond_remesh.py"
 CAPS = {
     "construct",
@@ -74,6 +74,8 @@ POLICY_KEYS = {
     "packet",
     "summary",
     "parent_attempt_root",
+    "attempt",
+    "output_identity",
     "output",
     "budget",
     "transfer",
@@ -235,6 +237,8 @@ def grant_for(policy):
             "packet",
             "summary",
             "parent_attempt_root",
+            "attempt",
+            "output_identity",
             "output",
             "transfer",
             "polish",
@@ -323,6 +327,147 @@ def ensure_unused(ledger, action_id, grant_id):
             raise Refusal("persistent action/grant replay refused")
 
 
+def directory_identity(path, *, timestamps=False):
+    path = canonical(str(path), directory=True)
+    st = path.stat()
+    if st.st_uid != os.geteuid():
+        raise Refusal("attempt/output directory is not owned by the current user")
+    result = {"device": st.st_dev, "inode": st.st_ino, "uid": st.st_uid, "mode": st.st_mode}
+    if timestamps:
+        result.update(mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns)
+    return result
+
+
+def validate_attempt(policy, case, component, environment):
+    record_path = bound(policy["attempt"])
+    attempt = exact(
+        read_object(record_path),
+        {"schema", "attempt_id", "created_at", "manifest"},
+        "standard attempt",
+    )
+    directory = record_path.parent
+    if (
+        record_path.name != "attempt.json"
+        or directory.parent.name != "attempts"
+        or attempt["schema"] != "pyoomph-attempt-v1"
+        or directory.name != attempt["attempt_id"]
+    ):
+        raise Refusal("attempt identity/path differs from standard helper contract")
+    try:
+        created = datetime.fromisoformat(attempt["created_at"])
+    except (TypeError, ValueError) as error:
+        raise Refusal("attempt creation timestamp is malformed") from error
+    if (
+        created.utcoffset() is None
+        or created.utcoffset().total_seconds() != 0
+        or created > datetime.now(UTC)
+    ):
+        raise Refusal("attempt creation timestamp is not a past UTC instant")
+    for name in ("base", "segments"):
+        child = canonical(str(directory / name), directory=True)
+        if any(child.iterdir()):
+            raise Refusal("standard attempt already contains run/segment history")
+    launch = read_object(bound(attempt["manifest"]))
+    if (
+        launch.get("schema") != "pyoomph-run-manifest-v1"
+        or launch.get("case") != policy["case"]
+        or launch.get("case_id") != case["case_id"]
+        or launch.get("fem_commit") != component["head"]
+        or launch.get("pyoomph_commit") != policy["pyoomph_commit"]
+        or launch.get("core_sha256") != policy["native_core_sha256"]
+        or launch.get("runner") != {"path": str(ROOT / DRIVER), "sha256": policy["driver_sha256"]}
+    ):
+        raise Refusal("attempt launch manifest differs from exact case/source/driver/environment")
+    receipt = read_object(bound(launch.get("environment_receipt")))
+    py = receipt.get("pyoomph")
+    interpreter = receipt.get("interpreter")
+    if not isinstance(py, dict) or not isinstance(interpreter, dict):
+        raise Refusal("attempt environment pyoomph/interpreter records must be objects")
+    if (
+        receipt.get("schema") != "pyoomph-environment-v1"
+        or receipt.get("compatible") is not True
+        or py.get("resolved_commit") != policy["pyoomph_commit"]
+        or py.get("locked_commit") != policy["pyoomph_commit"]
+        or py.get("core_sha256") != policy["native_core_sha256"]
+        or not environment.get("interpreter", {}).get("executable")
+        or interpreter.get("path") != environment.get("interpreter", {}).get("executable")
+    ):
+        raise Refusal("attempt environment receipt differs from selected interpreter/core pin")
+    output = canonical(policy["output"], exists=False)
+    if output != directory / "runtime":
+        raise Refusal("output must be this exact standard attempt runtime")
+    identity = exact(policy["output_identity"], {"mode", "parent", "directory"}, "output identity")
+    if identity["parent"] != directory_identity(directory):
+        raise Refusal("attempt directory identity changed")
+    if identity["mode"] == "absent":
+        if identity["directory"] is not None or output.exists():
+            raise Refusal("absent output identity was reused")
+    elif identity["mode"] == "precreated_empty":
+        if identity["directory"] != directory_identity(output, timestamps=True) or any(
+            output.iterdir()
+        ):
+            raise Refusal("helper runtime is occupied/reused or its identity changed")
+    else:
+        raise Refusal("unsupported output ownership mode")
+    return output
+
+
+def claim_output(output, identity, manifest):
+    """Initially claim an empty directory with an exclusive first manifest.
+
+    Later path-based writes require the caller's continued operational custody.
+    """
+    if directory_identity(output.parent) != identity["parent"]:
+        raise Refusal("attempt parent changed before output claim")
+    if identity["mode"] == "absent":
+        output.mkdir(mode=0o700)
+    else:
+        if directory_identity(output, timestamps=True) != identity["directory"]:
+            raise Refusal("runtime identity changed before exclusive claim")
+    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino, st.st_uid) != (
+            output.stat().st_dev,
+            output.stat().st_ino,
+            os.geteuid(),
+        ):
+            raise Refusal("runtime directory changed during exclusive claim")
+        if identity["mode"] == "precreated_empty":
+            expected = identity["directory"]
+            if (
+                st.st_dev,
+                st.st_ino,
+                st.st_uid,
+                st.st_mode,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+            ) != tuple(
+                expected[k] for k in ("device", "inode", "uid", "mode", "mtime_ns", "ctime_ns")
+            ):
+                raise Refusal("runtime fingerprint changed before manifest claim")
+        if os.listdir(fd):
+            raise Refusal("runtime is not empty at exclusive claim")
+        raw = (json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+        file_fd = os.open(
+            "run-manifest.json",
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=fd,
+        )
+        with os.fdopen(file_fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.fsync(fd)
+        if os.listdir(fd) != ["run-manifest.json"]:
+            raise Refusal("runtime gained foreign entries during initial manifest claim")
+        if (output.stat().st_dev, output.stat().st_ino) != (st.st_dev, st.st_ino):
+            raise Refusal("runtime path replaced after first manifest claim")
+    finally:
+        os.close(fd)
+
+
 def admit(policy_record, *, component=None, environment=None):
     """Check immutable metadata only; neither consume a grant nor authorise native work."""
     policy = exact(read_object(bound(policy_record)), POLICY_KEYS, "same-Bond policy")
@@ -403,10 +548,9 @@ def admit(policy_record, *, component=None, environment=None):
     attempt = canonical(policy["parent_attempt_root"], directory=True)
     if not Path(restart["parent_manifest"]["path"]).is_relative_to(attempt):
         raise Refusal("parent attempt does not contain its bound manifest")
-    output = canonical(policy["output"], exists=False)
-    canonical(str(output.parent), directory=True)
-    if output.exists() or output.is_relative_to(ROOT) or output.is_relative_to(attempt):
-        raise Refusal("new output must be absent and separate from source and entire prior attempt")
+    output = validate_attempt(policy, case, component, environment)
+    if output.is_relative_to(ROOT) or output.is_relative_to(attempt):
+        raise Refusal("output must be separate from source and the entire prior attempt")
     if ROOT.is_relative_to(output) or attempt.is_relative_to(output):
         raise Refusal("output cannot enclose the source or parent attempt")
     grant, authority = grant_for(policy)
@@ -793,6 +937,7 @@ def execute(declaration, admission_record, *, backend=None):
         "restart": d["restart"],
         "same_bond_action": d,
         "driver_sha256": d["policy"]["driver_sha256"],
+        "runner": {"path": str(ROOT / DRIVER), "sha256": d["policy"]["driver_sha256"]},
         "argv": sys.argv,
         "execution_admission": admission_record,
         "operational_admission_proved_by_this_runner": False,
@@ -812,9 +957,8 @@ def execute(declaration, admission_record, *, backend=None):
     failure = None
     created_output = False
     try:
-        output.mkdir(mode=0o700)
+        claim_output(output, d["policy"]["output_identity"], manifest)
         created_output = True
-        exclusive(output / "run-manifest.json", manifest)
         runner.append_progress(
             output, {"event": "start", "action_id": d["policy"]["action_id"]}, first=True
         )
@@ -937,6 +1081,8 @@ def execute(declaration, admission_record, *, backend=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?")
+    parser.add_argument("--out")
     parser.add_argument("--policy", required=True)
     parser.add_argument("--policy-sha256", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -950,7 +1096,18 @@ def main(argv=None):
             raise Refusal("metadata check does not accept native admission")
         if args.execute and not (args.admission and args.admission_sha256):
             raise Refusal("execution requires separately bound operational admission")
+        if args.execute and (args.case is None or args.out is None):
+            raise Refusal("execution requires a real case selector and --out")
+        if (args.case is None) != (args.out is None):
+            raise Refusal("case and output selectors must be supplied together")
         declaration = admit({"path": args.policy, "sha256": args.policy_sha256})
+        if args.case is not None and (
+            str(canonical(args.case)) != declaration["policy"]["case"]["path"]
+            or args.case != declaration["policy"]["case"]["path"]
+            or args.out != declaration["policy"]["output"]
+            or str(canonical(args.out, exists=False)) != args.out
+        ):
+            raise Refusal("CLI case/output selectors differ from immutable policy")
         if args.check:
             print(
                 json.dumps(

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from test_paper_same_bond_admission import checked, record, sync, write
+from test_paper_same_bond_admission import checked, fresh_standard_attempt, record, sync, write
 from test_paper_same_bond_admission import contract as contract_fixture
 from test_paper_same_bond_admission import deny_native as native_fixture
 
@@ -281,17 +281,15 @@ def test_failure_never_refunds_or_qualifies_or_replays(contract, failure):
         "cold",
     }:
         assert summary["debits"]["reserved_before_calls"]["newton_allowance"] == 7
-    f.policy["output"] = str(f.policy_path.parent / "another-output")
-    sync(f)
-    with pytest.raises(ValueError):
+    fresh_standard_attempt(f)
+    with pytest.raises(action.Refusal, match="persistent action/grant replay refused"):
         checked(f)
 
 
 def test_cross_process_claim_cannot_replay_under_a_new_output(contract):
     f = contract
     action.Budget(checked(f)).claim()
-    f.policy["output"] = str(f.policy_path.parent / "new-process-output")
-    sync(f)
+    fresh_standard_attempt(f)
     # Construct the child declaration from immutable fixture files. The replay
     # check, not the metadata output restriction, must stop the new process.
     raw = {
@@ -441,7 +439,6 @@ def test_interrupted_secondary_index_does_not_allow_action_replay(contract):
     # secondary action index became durable. The grant's embedded ID survives.
     (f.ledger / "actions" / (f.policy["action_id"] + ".json")).unlink()
     f.grant["grant_id"] = "different-new-grant"
-    f.policy["output"] = str(f.policy_path.parent / "after-interrupted-index")
     sync(f)
     with pytest.raises(ValueError, match="replay"):
         checked(f)
@@ -663,25 +660,67 @@ def test_wrong_interpolator_refused_before_native_remesh(production_adapter):
 
 def test_setup_manifest_failure_spends_no_grant(contract, monkeypatch):
     f = contract
-    original = action.exclusive
 
-    def failing(path, value):
-        if Path(path).name == "run-manifest.json":
-            raise OSError("synthetic manifest failure")
-        return original(path, value)
+    def failing(output, identity, manifest):
+        output.mkdir()
+        (output / "run-manifest.json").write_text("winner")
+        raise FileExistsError("exclusive manifest collision")
 
-    monkeypatch.setattr(action, "exclusive", failing)
+    monkeypatch.setattr(action, "claim_output", failing)
     with pytest.raises(OSError):
         action.execute(checked(f), admission(f), backend=FakeBackend(f))
     assert list((f.ledger / "actions").iterdir()) == []
-    assert (
-        action.read_object(Path(f.policy["output"]) / "summary.json")["debits"]["reservation_state"]
-        == "NOT_ATTEMPTED"
-    )
-    assert (
-        action.read_object(Path(f.policy["output"]) / "summary.json")["debits"]["whole_grant_spent"]
-        is None
-    )
+    assert (Path(f.policy["output"]) / "run-manifest.json").read_text() == "winner"
+    assert not (Path(f.policy["output"]) / "summary.json").exists()
+
+
+def test_failure_after_output_claim_before_budget_emits_unreserved_summary(contract, monkeypatch):
+    f = contract
+    original = action.verify_source
+    calls = []
+
+    def fail_after_claim(component):
+        calls.append(component)
+        if len(calls) == 3:  # checked(), execute re-admission, then post-claim verification.
+            raise action.Refusal("injected post-claim source refusal")
+        return original(component)
+
+    monkeypatch.setattr(action, "verify_source", fail_after_claim)
+    backend = FakeBackend(f)
+    with pytest.raises(action.Refusal, match="injected post-claim source refusal"):
+        action.execute(checked(f), admission(f), backend=backend)
+    output = Path(f.policy["output"])
+    assert (output / "run-manifest.json").is_file()
+    summary = action.read_object(output / "summary.json")
+    assert summary["debits"]["reservation_state"] == "NOT_ATTEMPTED"
+    assert summary["debits"]["whole_grant_spent"] is None
+    assert summary["phase_completion_reached"] is False
+    assert backend.calls == []
+    for name in ("actions", "grants", "events"):
+        assert list((f.ledger / name).iterdir()) == []
+
+
+def test_initial_manifest_claim_detects_foreign_entry_race(contract, monkeypatch):
+    f = contract
+    d = checked(f)
+    output = Path(f.policy["output"])
+    real_open = action.os.open
+
+    def racing_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "run-manifest.json" and kwargs.get("dir_fd") is not None:
+            (output / "foreign").write_text("retained foreign race evidence")
+        return fd
+
+    monkeypatch.setattr(action.os, "open", racing_open)
+    with pytest.raises(
+        action.Refusal, match="runtime gained foreign entries during initial manifest claim"
+    ):
+        action.claim_output(output, d["policy"]["output_identity"], {"owned": True})
+    assert action.read_object(output / "run-manifest.json") == {"owned": True}
+    assert (output / "foreign").read_text() == "retained foreign race evidence"
+    assert not (output / "summary.json").exists()
+    assert list((f.ledger / "grants").iterdir()) == []
 
 
 def test_grant_expiring_during_final_context_exit_is_not_success(contract, monkeypatch):
@@ -858,3 +897,52 @@ def test_remeshing_solve_snapshot_is_counted_before_entry(contract):
     assert {
         k: b.used[k] for k in ["snapshot", "save_state", "load_state", "restore", "get_residuals"]
     } == {"snapshot": 17, "save_state": 18, "load_state": 6, "restore": 3, "get_residuals": 8}
+
+
+def test_helper_empty_runtime_execute_records_real_runner(contract):
+    f = contract
+    output = Path(f.policy["output"])
+    output.mkdir()
+    f.policy["output_identity"] = {
+        "mode": "precreated_empty",
+        "parent": action.directory_identity(output.parent),
+        "directory": action.directory_identity(output, timestamps=True),
+    }
+    sync(f)
+    result = action.execute(checked(f), admission(f), backend=FakeBackend(f))
+    manifest = action.read_object(output / "run-manifest.json")
+    assert result["phase_completion_reached"] is True
+    assert manifest["runner"] == {
+        "path": str(action.ROOT / action.DRIVER),
+        "sha256": f.policy["driver_sha256"],
+    }
+
+
+def test_real_exclusive_manifest_collision_never_writes_winner_summary(contract, monkeypatch):
+    import os
+
+    f = contract
+    out = Path(f.policy["output"])
+    out.mkdir()
+    f.policy["output_identity"] = {
+        "mode": "precreated_empty",
+        "parent": action.directory_identity(out.parent),
+        "directory": action.directory_identity(out, timestamps=True),
+    }
+    sync(f)
+    d = checked(f)
+    auth = admission(f)
+    old = os.open
+
+    def race(path, flags, *args, **kwargs):
+        if path == "run-manifest.json" and "dir_fd" in kwargs:
+            fd = old(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=kwargs["dir_fd"])
+            os.write(fd, b"winner")
+            os.close(fd)
+        return old(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", race)
+    with pytest.raises(FileExistsError):
+        action.execute(d, auth, backend=FakeBackend(f))
+    assert (out / "run-manifest.json").read_text() == "winner"
+    assert not (out / "summary.json").exists() and not list((f.ledger / "actions").iterdir())
