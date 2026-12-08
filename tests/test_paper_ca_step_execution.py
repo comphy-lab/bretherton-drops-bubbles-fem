@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import copy
+import json
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -40,6 +42,19 @@ def admission(f, policy=None, policy_record=None):
         "schema": action.SCHEMA + "/admission", "policy": policy_record,
         "grant": policy["budget"], "not_after_utc": policy["not_after_utc"],
         "operational_evidence": [evidence]})
+
+
+def command_for(d, admission_record):
+    return [sys.executable, str(action.ROOT / action.DRIVER), d["policy"]["case"]["path"],
+        "--out", d["policy"]["output"], "--policy", d["policy_record"]["path"],
+        "--policy-sha256", d["policy_record"]["sha256"], "--execute",
+        "--admission", admission_record["path"],
+        "--admission-sha256", admission_record["sha256"]]
+
+
+def execute_step(d, admission_record, *, backend):
+    return action.execute_step(d, admission_record,
+        command=command_for(d, admission_record), backend=backend)
 
 
 class Problem:
@@ -258,7 +273,7 @@ def test_one_step_order_and_last_success_write(contract, monkeypatch):
     monkeypatch.setattr(action.shared, "exclusive", exclusive)
     d = checked(f)
     before = action.final.tree_inventory(f.parent.parent)
-    result = action.execute_step(d, admission(f), backend=backend)
+    result = execute_step(d, admission(f), backend=backend)
     assert backend.calls.index("load_parent_own_case") < backend.calls.index("assign_ca_only")
     assert backend.calls.index("measure") < backend.calls.index("assign_ca_only")
     assert backend.calls.index("assign_ca_only") < backend.calls.index("existing_polish_under_child_case")
@@ -274,11 +289,47 @@ def test_one_step_order_and_last_success_write(contract, monkeypatch):
     assert whole["refunds"] is False
 
 
+def test_main_manifests_preserve_consumed_arguments(contract, monkeypatch):
+    f, backend = contract, Backend()
+    mock_polish(backend, monkeypatch)
+    d = checked(f)
+    policy = d["policy"]
+    execution_admission = admission(f)
+    command = command_for(d, execution_admission)
+    monkeypatch.setattr(sys, "argv", ["pytest", "unrelated-host-argument"])
+    monkeypatch.setattr(action, "NativeBackend", lambda: backend)
+    assert action.main(command[2:]) == 0
+    for directory in (Path(policy["output"]), Path(policy["output"]) / "cold"):
+        manifest = json.loads((directory / "run-manifest.json").read_text())
+        assert manifest["argv"] == command
+        assert manifest["case_path"] == command[2]
+        assert manifest["runner"]["path"] == command[1]
+        assert isinstance(manifest["argv"], list) and all(
+            isinstance(part, str) and part for part in manifest["argv"])
+        parsed = action.argument_parser().parse_args(manifest["argv"][2:])
+        assert {"path": str(parsed.policy), "sha256": parsed.policy_sha256} == d["policy_record"]
+        assert {"path": str(parsed.admission), "sha256": parsed.admission_sha256} == execution_admission
+
+
+@pytest.mark.parametrize("selector", ["case", "--out", "--policy", "--policy-sha256",
+    "--admission", "--admission-sha256"])
+def test_mismatched_command_refuses_before_claim(contract, selector):
+    f, backend = contract, Backend()
+    d, bound = checked(f), admission(f)
+    command = command_for(d, bound)
+    command[2 if selector == "case" else command.index(selector) + 1] += "-different"
+    before = action.final.tree_inventory(f.work)
+    with pytest.raises(ValueError, match="execution command differs"):
+        action.execute_step(d, bound, command=command, backend=backend)
+    assert action.final.tree_inventory(f.work) == before
+    assert not backend.calls
+
+
 def test_two_step_typed_lineage_real_restart_under_own_case(contract, monkeypatch):
     f = contract
     first = Backend(); mock_polish(first, monkeypatch)
     root_target = checked(f)["corner_lineage"]["target_case_sha256"]
-    result = action.execute_step(checked(f), admission(f), backend=first)
+    result = execute_step(checked(f), admission(f), backend=first)
     parent = child_record(f, f.step_policy, result, "first")
     admitted = action.admit_parent(parent, component=f.component, environment=f.environment)
     assert admitted["index"] == 0
@@ -287,14 +338,14 @@ def test_two_step_typed_lineage_real_restart_under_own_case(contract, monkeypatc
     policy, policy_record = make_policy(f, 1, parent)
     d = action.prepare_step(policy_record, component=f.component, environment=f.environment)
     second = Backend(); mock_polish(second, monkeypatch)
-    result2 = action.execute_step(d, admission(f, policy, policy_record), backend=second)
+    result2 = execute_step(d, admission(f, policy, policy_record), backend=second)
     parent2 = child_record(f, policy, result2, "second")
     admitted2 = action.admit_parent(parent2, component=f.component, environment=f.environment)
     assert admitted2["index"] == 1
     assert admitted2["corner_lineage"]["target_case_sha256"] == root_target
     assert admitted2["summary"]["ca_lineage"]["parent"] == parent
     with pytest.raises(ValueError):
-        action.execute_step(d, admission(f, policy, policy_record), backend=second)
+        execute_step(d, admission(f, policy, policy_record), backend=second)
 
 
 @pytest.mark.parametrize("fault", ["signature", "parent_scalar", "load", "assignment", "polish",
@@ -305,7 +356,7 @@ def test_failures_do_not_publish_a_parent(contract, monkeypatch, fault):
     mock_polish(backend, monkeypatch)
     d = checked(f)
     with pytest.raises((ValueError, RuntimeError)):
-        action.execute_step(d, admission(f), backend=backend)
+        execute_step(d, admission(f), backend=backend)
     output = Path(f.step_policy["output"])
     assert not (output / "summary.json").exists()
     failure = action.shared.read_object(output / "ca-step-failure.json")
@@ -339,7 +390,7 @@ def test_publication_failure_cannot_be_consumed(contract, monkeypatch, fault):
     monkeypatch.setattr(action.runner, "append_progress", progress)
     monkeypatch.setattr(action.shared, "exclusive", exclusive)
     with pytest.raises((OSError, RuntimeError)):
-        action.execute_step(checked(f), admission(f), backend=backend)
+        execute_step(checked(f), admission(f), backend=backend)
     out = Path(f.step_policy["output"])
     assert (out / "ca-step-failure.json").is_file()
     if (out / "summary.json").is_file():
@@ -953,7 +1004,7 @@ def test_prospective_admission_mismatch_refuses_before_construction(contract, mo
     obj["policy"]["sha256"] = "0" * 64
     bound = write(Path(bound["path"]), obj)
     with pytest.raises(ValueError, match="prospective admission"):
-        action.execute_step(checked(f), bound, backend=backend)
+        execute_step(checked(f), bound, backend=backend)
     assert not backend.calls
     assert not list(f.ledger.joinpath("grants").iterdir())
 
@@ -994,7 +1045,7 @@ def test_supplied_finite_grant_blocks_extra_entries(contract, monkeypatch, fault
     mock_polish(backend, monkeypatch)
     d = checked(f)
     with pytest.raises(ValueError, match="allowance exhausted|undeclared/exhausted remesh"):
-        action.execute_step(d, admission(f), backend=backend)
+        execute_step(d, admission(f), backend=backend)
     assert "rollback" in backend.calls
     assert backend.problem.sig == d["parent"]["signature"]
     assert (f.ledger / "grants" / (f.grant["grant_id"] + ".json")).is_file()
@@ -1003,7 +1054,7 @@ def test_supplied_finite_grant_blocks_extra_entries(contract, monkeypatch, fault
 def test_replay_refused_after_disposable_output_is_moved(contract, monkeypatch):
     f, backend = contract, Backend()
     mock_polish(backend, monkeypatch)
-    action.execute_step(checked(f), admission(f), backend=backend)
+    execute_step(checked(f), admission(f), backend=backend)
     output = Path(f.step_policy["output"])
     output.rename(output.with_name("retained-runtime"))
     output.mkdir()
@@ -1011,7 +1062,7 @@ def test_replay_refused_after_disposable_output_is_moved(contract, monkeypatch):
     f.step_record = write(f.meta / "policy-0.json", f.step_policy)
     fresh = Backend(); mock_polish(fresh, monkeypatch)
     with pytest.raises(ValueError, match="replay"):
-        action.execute_step(checked(f), admission(f), backend=fresh)
+        execute_step(checked(f), admission(f), backend=fresh)
     assert fresh.calls == []
 
 
@@ -1027,7 +1078,7 @@ def test_crash_after_first_claim_stays_spent(contract, monkeypatch):
 
     monkeypatch.setattr(action.shared, "exclusive", crash)
     with pytest.raises(OSError, match="primary whole-grant claim"):
-        action.execute_step(checked(f), admission(f), backend=backend)
+        execute_step(checked(f), admission(f), backend=backend)
     assert not backend.calls
     slot = f.ledger / "grants" / (f.grant["grant_id"] + ".json")
     assert slot.is_file()
@@ -1082,7 +1133,7 @@ def test_review_replay_race_refuses_before_runtime_claim(contract, monkeypatch):
         write(f.ledger / "actions" / (f.path["action_ids"][1] + ".json"), {"known_clash": True})
     monkeypatch.setattr(backend, "require_supported", clash)
     with pytest.raises(ValueError, match="replay"):
-        action.execute_step(d, admission(f), backend=backend)
+        execute_step(d, admission(f), backend=backend)
     assert list(Path(d["policy"]["output"]).iterdir()) == []
     assert list((f.ledger / "grants").iterdir()) == []
 
@@ -1095,7 +1146,7 @@ def test_review_post_restore_cold_pair_and_raw_warm_diagnostic(contract, monkeyp
         p.metrics["stationary_residual_linf"] += 1e-15
         return checkpoint(p, d, output)
     monkeypatch.setattr(backend, "checkpoint", changed_residual)
-    result = action.execute_step(checked(f), admission(f), backend=backend)
+    result = execute_step(checked(f), admission(f), backend=backend)
     assert result["pre_checkpoint_measures"] != result["measurements"][0]
     assert result["measurements"][0] == result["measurements"][1] == result["cold_session"]["measurements"]
     assert result["before"] == result["cold_session"]["before"]
@@ -1125,7 +1176,7 @@ def test_review_primary_error_survives_refused_rollback(contract, monkeypatch):
     monkeypatch.setattr(action.model, "polish_confined_state", polish)
     monkeypatch.setattr(backend, "restore", rollback)
     with pytest.raises(RuntimeError, match="ORIGINAL POLISH FAILURE") as caught:
-        action.execute_step(checked(f), admission(f), backend=backend)
+        execute_step(checked(f), admission(f), backend=backend)
     assert "rollback unverified" in " ".join(caught.value.__notes__)
     failure = action.shared.read_object(Path(f.step_policy["output"]) / "ca-step-failure.json")
     assert "ORIGINAL POLISH FAILURE" in failure["error"]
@@ -1160,12 +1211,12 @@ def test_review_failed_mesh_transition_keeps_primary_and_hard_anchors(contract, 
 def test_review_child_consumption_crosslinks(contract, monkeypatch, fault):
     f, first = contract, Backend()
     mock_polish(first, monkeypatch)
-    result = action.execute_step(checked(f), admission(f), backend=first)
+    result = execute_step(checked(f), admission(f), backend=first)
     first_record = child_record(f, f.step_policy, result, "first-review")
     policy, record2 = make_policy(f, 1, first_record)
     second = Backend(); mock_polish(second, monkeypatch)
     d2 = action.prepare_step(record2, component=f.component, environment=f.environment)
-    result2 = action.execute_step(d2, admission(f, policy, record2), backend=second)
+    result2 = execute_step(d2, admission(f, policy, record2), backend=second)
     second_record = child_record(f, policy, result2, "second-review")
     real_admit = action.admit_parent
     previous = real_admit(first_record, component=f.component, environment=f.environment)

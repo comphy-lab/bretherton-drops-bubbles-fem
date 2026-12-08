@@ -1305,9 +1305,32 @@ def native_identity(signature):
         signature["serialized_state"].items() if key != "sha256"}}
 
 
-def execute_step(declaration, admission_record, *, backend=None):
+def execution_command(command, declaration, admission_record):
+    """Bind the supplied invocation to the inputs consumed before any claim."""
+    if (not isinstance(command, list) or len(command) < 3
+            or any(not isinstance(part, str) or not part for part in command)
+            or command[:2] != [sys.executable, str(ROOT / DRIVER)]):
+        raise Refusal("execution command must identify this interpreter and driver")
+    try:
+        args = argument_parser().parse_args(command[2:])
+    except SystemExit as error:
+        raise Refusal("execution command cannot be parsed") from error
+    policy = declaration["policy"]
+    if (not args.execute or args.check
+            or str(args.case) != policy["case"]["path"]
+            or str(args.out) != policy["output"]
+            or {"path": str(args.policy), "sha256": args.policy_sha256}
+                != declaration["policy_record"]
+            or {"path": str(args.admission), "sha256": args.admission_sha256}
+                != admission_record):
+        raise Refusal("execution command differs from consumed case/output/policy/admission")
+    return list(command)
+
+
+def execute_step(declaration, admission_record, *, command, backend=None):
     """Execute exactly one admitted step; no retry or accepted partial output."""
     d = declaration
+    command = execution_command(command, d, admission_record)
     if prepare_step(d["policy_record"], component=d["component"], environment=d["environment"]) != d:
         raise Refusal("checked step declaration drift")
     admission = admission_for(admission_record, d)
@@ -1317,7 +1340,8 @@ def execute_step(declaration, admission_record, *, backend=None):
     output = Path(policy["output"])
     budget = Budget(d)
     budget.admission_deadline = admission["not_after_utc"]
-    manifest = {"schema": "pyoomph-runner-manifest-v1", "case_path": policy["case"]["path"],
+    manifest = {"schema": "pyoomph-runner-manifest-v1", "argv": command,
+        "case_path": policy["case"]["path"],
         "case_file": policy["case"]["path"], "case_sha256": policy["case"]["sha256"],
         "case_id": d["case"]["case_id"], "case_fields_used": list(model.CASE_FIELDS_USED),
         "component": d["component"], "component_commit": d["component"]["head"],
@@ -1511,7 +1535,7 @@ def execute_step(declaration, admission_record, *, backend=None):
     return result
 
 
-def main(argv=None):
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", type=Path)
     parser.add_argument("--out", type=Path, required=True)
@@ -1522,7 +1546,12 @@ def main(argv=None):
     modes.add_argument("--execute", action="store_true")
     parser.add_argument("--admission", type=Path)
     parser.add_argument("--admission-sha256")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    args = argument_parser().parse_args(arguments)
     try:
         if args.check and (args.admission or args.admission_sha256):
             raise Refusal("--check cannot be combined with execution admission")
@@ -1536,7 +1565,8 @@ def main(argv=None):
             raise Refusal("real case/--out must equal exact policy inputs")
         d = prepare_step(record)
         result = d if args.check else execute_step(d,
-            {"path": str(args.admission), "sha256": args.admission_sha256})
+            {"path": str(args.admission), "sha256": args.admission_sha256},
+            command=[sys.executable, str(ROOT / DRIVER), *arguments])
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0
     except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
